@@ -1,0 +1,2401 @@
+// Lite Browser - a small dual-screen web browser for PortMaster / BananaOS (Anbernic RG DS / RG DS+).
+// Top screen: the page.  Bottom (touch) screen: address bar, nav buttons and an on-screen keyboard.
+// SDL2 (software drawn) + litehtml (HTML/CSS layout, NO JavaScript) + libcurl + stb_truetype/stb_image.
+//
+// Usage: litebrowser [--native] [--fullscreen] [url]
+// Env:   BR_LAYOUT=side|stack  BR_SWAP=1 (swap which panel is top)  BR_IMAGES=0  BR_INSECURE=1
+//        BR_CA=<cacert.pem>  BR_FONTDIR=<dir>  BR_GCDB=<gamecontrollerdb.txt>  BR_SWAP_AB=1
+//        BR_HOME=<url>  BR_WINDOW=WxH (desktop testing)  BR_DEBUG=1  BR_SHOT=<file.bmp> (screenshot+exit)
+
+#include <SDL2/SDL.h>
+#include <curl/curl.h>
+#include <litehtml.h>
+#include <litehtml/el_text.h>
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <condition_variable>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <unistd.h>
+#include <dirent.h>
+#include <functional>
+#include <numeric>
+#include <climits>
+#include <sys/stat.h>
+#include <unordered_map>
+#include <vector>
+
+#define STB_TRUETYPE_IMPLEMENTATION
+#include "stb_truetype.h"
+#define STB_IMAGE_IMPLEMENTATION
+#define STBI_NO_STDIO
+#define STBI_NO_HDR
+#define STBI_NO_LINEAR
+#define STBI_NO_PSD
+#define STBI_NO_TGA
+#define STBI_NO_PIC
+#define STBI_NO_PNM
+#include "stb_image.h"
+
+using std::string;
+using std::vector;
+
+static bool g_debug = false;
+#define LOG(...) do { fprintf(stderr, __VA_ARGS__); fputc('\n', stderr); fflush(stderr); } while (0)
+#define DBG(...) do { if (g_debug) LOG(__VA_ARGS__); } while (0)
+
+static string g_dir = ".";
+static thread_local bool tl_worker = false;
+static std::atomic<int> g_gen{0};          // current navigation generation (stale jobs abort)
+
+// ----------------------------------------------------------------------------------------------
+// framebuffer
+// ----------------------------------------------------------------------------------------------
+struct Rect {
+    int x = 0, y = 0, w = 0, h = 0;
+    bool has(int px, int py) const { return px >= x && py >= y && px < x + w && py < y + h; }
+};
+static Rect isect(const Rect& a, const Rect& b) {
+    int x0 = std::max(a.x, b.x), y0 = std::max(a.y, b.y);
+    int x1 = std::min(a.x + a.w, b.x + b.w), y1 = std::min(a.y + a.h, b.y + b.h);
+    return Rect{x0, y0, std::max(0, x1 - x0), std::max(0, y1 - y0)};
+}
+static struct { int w = 0, h = 0; vector<uint32_t> px; Rect clip; } FB;
+
+static inline void blendpx(uint32_t& d, int r, int g, int b, int a) {
+    if (a <= 0) return;
+    if (a >= 255) { d = 0xFF000000u | (r << 16) | (g << 8) | b; return; }
+    int dr = (d >> 16) & 255, dg = (d >> 8) & 255, db = d & 255;
+    dr += ((r - dr) * a + 127) / 255;
+    dg += ((g - dg) * a + 127) / 255;
+    db += ((b - db) * a + 127) / 255;
+    d = 0xFF000000u | (dr << 16) | (dg << 8) | db;
+}
+static void fill_rect(Rect r, uint32_t rgb, int a = 255) {
+    r = isect(r, FB.clip);
+    int R = (rgb >> 16) & 255, G = (rgb >> 8) & 255, B = rgb & 255;
+    for (int y = r.y; y < r.y + r.h; y++) {
+        uint32_t* row = &FB.px[(size_t)y * FB.w];
+        for (int x = r.x; x < r.x + r.w; x++) blendpx(row[x], R, G, B, a);
+    }
+}
+static void fill_circle(int cx, int cy, int rad, uint32_t rgb, bool ring = false) {
+    int R = (rgb >> 16) & 255, G = (rgb >> 8) & 255, B = rgb & 255;
+    for (int y = -rad; y <= rad; y++)
+        for (int x = -rad; x <= rad; x++) {
+            int d2 = x * x + y * y;
+            bool in = ring ? (d2 <= rad * rad && d2 >= (rad - 1) * (rad - 1)) : d2 <= rad * rad;
+            int px = cx + x, py = cy + y;
+            if (in && FB.clip.has(px, py)) blendpx(FB.px[(size_t)py * FB.w + px], R, G, B, 255);
+        }
+}
+static inline uint32_t col(const litehtml::web_color& c) { return ((uint32_t)c.red << 16) | ((uint32_t)c.green << 8) | c.blue; }
+
+// ----------------------------------------------------------------------------------------------
+// fonts (stb_truetype)
+// ----------------------------------------------------------------------------------------------
+struct FontFile { vector<unsigned char> data; stbtt_fontinfo info; bool ok = false; };
+static FontFile FF[6];  // sans, sans-bold, mono, mono-bold, serif, serif-bold
+struct Font { int file; int px; float scale; int ascent, descent, xh; unsigned deco; };
+struct Glyph { int w = 0, h = 0, xo = 0, yo = 0; float adv = 0; vector<uint8_t> bmp; };
+static std::unordered_map<uint64_t, Glyph> GC;
+static std::mutex GCmx;
+
+static bool load_ff(int i, const string& path) {
+    FILE* f = fopen(path.c_str(), "rb");
+    if (!f) return false;
+    fseek(f, 0, SEEK_END); long n = ftell(f); fseek(f, 0, SEEK_SET);
+    FF[i].data.resize(n);
+    if (fread(FF[i].data.data(), 1, n, f) != (size_t)n) { fclose(f); return false; }
+    fclose(f);
+    FF[i].ok = stbtt_InitFont(&FF[i].info, FF[i].data.data(), stbtt_GetFontOffsetForIndex(FF[i].data.data(), 0)) != 0;
+    return FF[i].ok;
+}
+static void load_fonts() {
+    const char* env = getenv("BR_FONTDIR");
+    vector<string> dirs;
+    if (env) dirs.push_back(env);
+    dirs.push_back(g_dir + "/fonts");
+    dirs.push_back("/usr/share/fonts/truetype/dejavu");
+    dirs.push_back("/usr/share/fonts/dejavu");
+    dirs.push_back("/usr/share/fonts/TTF");
+    const char* names[6] = {"DejaVuSans.ttf", "DejaVuSans-Bold.ttf", "DejaVuSansMono.ttf", "DejaVuSansMono-Bold.ttf", "DejaVuSerif.ttf", "DejaVuSerif-Bold.ttf"};
+    for (int i = 0; i < 6; i++)
+        for (auto& d : dirs)
+            if (load_ff(i, d + "/" + names[i])) { LOG("font %s from %s", names[i], d.c_str()); break; }
+    if (!FF[0].ok) { LOG("FATAL: no font found (put DejaVuSans.ttf into fonts/)"); exit(1); }
+}
+static Font* make_font(bool mono, bool bold, int px, unsigned deco, bool serif = false) {
+    int file = (mono ? 2 : serif ? 4 : 0) + (bold ? 1 : 0);
+    if (!FF[file].ok) file = (bold && FF[1].ok) ? 1 : 0;
+    if (px < 6) px = 6;
+    Font* f = new Font();
+    f->file = file; f->px = px; f->deco = deco;
+    stbtt_fontinfo* in = &FF[file].info;
+    f->scale = stbtt_ScaleForMappingEmToPixels(in, (float)px);
+    int a, d, lg; stbtt_GetFontVMetrics(in, &a, &d, &lg);
+    f->ascent = (int)ceilf(a * f->scale);
+    f->descent = (int)ceilf(-d * f->scale);
+    int x0, y0, x1, y1;
+    stbtt_GetCodepointBox(in, 'x', &x0, &y0, &x1, &y1);
+    f->xh = (int)(y1 * f->scale);
+    return f;
+}
+static Font* ui_font(int px, bool bold = false) {
+    static std::map<int, Font*> m;
+    int k = px * 2 + (bold ? 1 : 0);
+    auto it = m.find(k);
+    if (it != m.end()) return it->second;
+    return m[k] = make_font(false, bold, px, 0);
+}
+static const Glyph& glyph(const Font* f, uint32_t cp) {
+    if (cp == 0xA0) cp = ' ';
+    uint64_t key = ((uint64_t)f->file << 56) | ((uint64_t)f->px << 32) | cp;
+    std::lock_guard<std::mutex> lk(GCmx);
+    auto it = GC.find(key);
+    if (it != GC.end()) return it->second;
+    Glyph& g = GC[key];
+    stbtt_fontinfo* in = &FF[f->file].info;
+    int adv, lsb; stbtt_GetCodepointHMetrics(in, (int)cp, &adv, &lsb);
+    g.adv = adv * f->scale;
+    int x0, y0, x1, y1;
+    stbtt_GetCodepointBitmapBox(in, (int)cp, f->scale, f->scale, &x0, &y0, &x1, &y1);
+    g.w = x1 - x0; g.h = y1 - y0; g.xo = x0; g.yo = y0;
+    if (g.w > 0 && g.h > 0 && g.w < 512 && g.h < 512) {
+        g.bmp.resize((size_t)g.w * g.h);
+        stbtt_MakeCodepointBitmap(in, g.bmp.data(), g.w, g.h, g.w, f->scale, f->scale, (int)cp);
+    } else { g.w = g.h = 0; }
+    return g;
+}
+static uint32_t next_cp(const char*& s) {
+    unsigned char c = (unsigned char)*s++;
+    if (c < 0x80) return c;
+    int n = (c >> 5) == 6 ? 1 : (c >> 4) == 14 ? 2 : (c >> 3) == 30 ? 3 : 0;
+    if (!n) return 0xFFFD;
+    uint32_t cp = c & (0x3F >> n);
+    for (int i = 0; i < n; i++) {
+        if ((*s & 0xC0) != 0x80) return 0xFFFD;
+        cp = (cp << 6) | (*s++ & 0x3F);
+    }
+    return cp;
+}
+static float text_w(const Font* f, const char* s) {
+    float w = 0;
+    while (*s) { uint32_t cp = next_cp(s); if (cp == 0x200B || cp == 0xFEFF) continue; w += glyph(f, cp).adv; }
+    return w;
+}
+static void draw_str(const Font* f, const char* s, int x, int baseline, uint32_t rgb, int alpha = 255) {
+    float pen = (float)x;
+    int R = (rgb >> 16) & 255, G = (rgb >> 8) & 255, B = rgb & 255;
+    while (*s) {
+        uint32_t cp = next_cp(s);
+        if (cp == 0x200B || cp == 0xFEFF) continue;
+        const Glyph& g = glyph(f, cp);
+        int gx = (int)lroundf(pen) + g.xo, gy = baseline + g.yo;
+        for (int yy = 0; yy < g.h; yy++) {
+            int py = gy + yy;
+            if (py < FB.clip.y || py >= FB.clip.y + FB.clip.h) continue;
+            for (int xx = 0; xx < g.w; xx++) {
+                int px = gx + xx;
+                if (px < FB.clip.x || px >= FB.clip.x + FB.clip.w) continue;
+                int a = g.bmp[(size_t)yy * g.w + xx];
+                if (a) blendpx(FB.px[(size_t)py * FB.w + px], R, G, B, a * alpha / 255);
+            }
+        }
+        pen += g.adv;
+    }
+}
+
+// ----------------------------------------------------------------------------------------------
+// networking
+// ----------------------------------------------------------------------------------------------
+static string g_cainfo, g_cookie_path, g_ua = "Mozilla/5.0 (X11; Linux aarch64; rv:109.0) Gecko/20100101 LiteBrowser/0.1";
+static bool g_cookies_on = true;
+static vector<std::pair<int, int>> g_items;   // (top, bottom) of text lines and images in document coordinates, for page breaks
+static bool g_collect = false;
+struct Settings {
+    bool images = true, css = true, cookies = true, book_cw = false;
+    int maxkb = 8192;   // page size limit (main document)
+    int zoom = 100;     // percent
+};
+static Settings g_set;
+static std::atomic<long long> g_bytes_total{0}, g_job_bytes{0};   // bytes actually transferred
+static thread_local bool tl_truncated = false;                    // last http_get stopped at the size limit
+static CURL* g_curl = nullptr;   // one reused handle (worker thread only): keeps connections and the cookie jar alive
+static bool g_insecure = false;
+
+static string resolve_url(const string& base, const string& rel) {
+    if (rel.empty()) return base;
+    CURLU* h = curl_url();
+    string out;
+    bool ok = true;
+    if (!base.empty()) ok = curl_url_set(h, CURLUPART_URL, base.c_str(), CURLU_NON_SUPPORT_SCHEME) == CURLUE_OK;
+    if (ok && curl_url_set(h, CURLUPART_URL, rel.c_str(), CURLU_NON_SUPPORT_SCHEME | CURLU_URLENCODE) == CURLUE_OK) {
+        char* p = nullptr;
+        if (curl_url_get(h, CURLUPART_URL, &p, 0) == CURLUE_OK && p) { out = p; curl_free(p); }
+    }
+    curl_url_cleanup(h);
+    return out.empty() ? rel : out;
+}
+
+struct Buf { string d; size_t cap; bool trunc = false; };
+static size_t wcb(char* p, size_t s, size_t n, void* u) {
+    Buf* b = (Buf*)u; size_t k = s * n;
+    if (b->d.size() + k > b->cap) { b->d.append(p, b->cap > b->d.size() ? b->cap - b->d.size() : 0); b->trunc = true; return 0; }
+    b->d.append(p, k);
+    return k;
+}
+static int progcb(void* u, curl_off_t, curl_off_t, curl_off_t, curl_off_t) {
+    return g_gen.load() != *(int*)u ? 1 : 0;
+}
+static bool http_get(const string& url, string& out, string* final_url, string* ctype, size_t cap, int timeout,
+                     int gen, string* err = nullptr, const string* post = nullptr, const string* post_ct = nullptr, long* status_out = nullptr) {
+    if (!g_curl) g_curl = curl_easy_init();
+    CURL* c = g_curl;
+    if (!c) return false;
+    curl_easy_reset(c);   // keeps cookies, connections, DNS and TLS session caches
+    Buf b{string(), cap};
+    curl_easy_setopt(c, CURLOPT_URL, url.c_str());
+    curl_easy_setopt(c, CURLOPT_FOLLOWLOCATION, 1L);
+    curl_easy_setopt(c, CURLOPT_MAXREDIRS, 8L);
+    curl_easy_setopt(c, CURLOPT_PROTOCOLS, (long)(CURLPROTO_HTTP | CURLPROTO_HTTPS | CURLPROTO_FILE));
+    curl_easy_setopt(c, CURLOPT_REDIR_PROTOCOLS, (long)(CURLPROTO_HTTP | CURLPROTO_HTTPS));
+    curl_easy_setopt(c, CURLOPT_USERAGENT, g_ua.c_str());
+    curl_easy_setopt(c, CURLOPT_ACCEPT_ENCODING, "");
+    curl_easy_setopt(c, CURLOPT_TIMEOUT, (long)timeout);
+    curl_easy_setopt(c, CURLOPT_CONNECTTIMEOUT, 8L);
+    curl_easy_setopt(c, CURLOPT_NOSIGNAL, 1L);
+    curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, wcb);
+    curl_easy_setopt(c, CURLOPT_WRITEDATA, &b);
+    curl_easy_setopt(c, CURLOPT_XFERINFOFUNCTION, progcb);
+    curl_easy_setopt(c, CURLOPT_XFERINFODATA, &gen);
+    curl_easy_setopt(c, CURLOPT_NOPROGRESS, 0L);
+    if (!g_cainfo.empty()) curl_easy_setopt(c, CURLOPT_CAINFO, g_cainfo.c_str());
+    if (g_insecure) { curl_easy_setopt(c, CURLOPT_SSL_VERIFYPEER, 0L); curl_easy_setopt(c, CURLOPT_SSL_VERIFYHOST, 0L); }
+    if (g_cookies_on && !g_cookie_path.empty()) {
+        static bool loaded = false;
+        curl_easy_setopt(c, CURLOPT_COOKIEFILE, loaded ? "" : g_cookie_path.c_str());   // "" = enable engine, keep what is in memory
+        loaded = true;
+        curl_easy_setopt(c, CURLOPT_COOKIEJAR, g_cookie_path.c_str());
+    }
+    struct curl_slist* hl = nullptr;
+    if (!g_set.images || !g_set.css) hl = curl_slist_append(hl, "Save-Data: on");
+    if (post && post_ct && !post_ct->empty()) {
+        hl = curl_slist_append(hl, ("Content-Type: " + *post_ct).c_str());
+    }
+    if (hl) curl_easy_setopt(c, CURLOPT_HTTPHEADER, hl);
+    if (post) {
+        curl_easy_setopt(c, CURLOPT_POST, 1L);
+        curl_easy_setopt(c, CURLOPT_POSTFIELDSIZE, (long)post->size());
+        curl_easy_setopt(c, CURLOPT_COPYPOSTFIELDS, post->c_str());
+    }
+    CURLcode rc = curl_easy_perform(c);
+    if (hl) curl_slist_free_all(hl);
+    tl_truncated = false;
+    if (rc == CURLE_WRITE_ERROR && b.trunc) { tl_truncated = true; rc = CURLE_OK; }   // hit the size limit: keep what we have
+    { curl_off_t dl = 0; curl_easy_getinfo(c, CURLINFO_SIZE_DOWNLOAD_T, &dl); g_bytes_total += dl; g_job_bytes += dl; }
+    if (final_url && g_cookies_on && !g_cookie_path.empty()) curl_easy_setopt(c, CURLOPT_COOKIELIST, "FLUSH");   // persist cookies after page loads
+    long code = 0; char* ct = nullptr; char* eff = nullptr;
+    curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &code);
+    if (status_out) *status_out = code;
+    curl_easy_getinfo(c, CURLINFO_CONTENT_TYPE, &ct);
+    curl_easy_getinfo(c, CURLINFO_EFFECTIVE_URL, &eff);
+    if (final_url && eff) *final_url = eff;
+    if (ctype) *ctype = ct ? ct : "";
+    bool ok = rc == CURLE_OK && (code == 0 || code < 400);
+    if (!ok && err) {
+        if (rc != CURLE_OK) *err = curl_easy_strerror(rc);
+        else *err = "HTTP " + std::to_string(code);
+        if (rc == CURLE_PEER_FAILED_VERIFICATION || rc == CURLE_SSL_CACERT_BADFILE)
+            *err += " (check the device clock, or set BR_INSECURE=1 / BR_CA=cacert.pem)";
+    }
+    // keep the body of an HTTP error page so it can be shown
+    if (!ok && rc == CURLE_OK) out = b.d;
+    else if (ok) out = std::move(b.d);
+    return ok;
+}
+
+// ----------------------------------------------------------------------------------------------
+// images
+// ----------------------------------------------------------------------------------------------
+struct Img { int w = 0, h = 0, ow = 0, oh = 0; vector<uint32_t> px; };  // w,h stored; ow,oh intrinsic
+
+static std::shared_ptr<Img> decode_image(const string& data) {
+    int w, h, n;
+    unsigned char* p = stbi_load_from_memory((const unsigned char*)data.data(), (int)data.size(), &w, &h, &n, 4);
+    if (!p) return nullptr;
+    auto im = std::make_shared<Img>();
+    im->ow = w; im->oh = h;
+    int f = std::max((w + 1199) / 1200, (h + 1199) / 1200);
+    if (f < 1) f = 1;
+    im->w = w / f; im->h = h / f;
+    if (im->w < 1) im->w = 1;
+    if (im->h < 1) im->h = 1;
+    im->px.resize((size_t)im->w * im->h);
+    for (int y = 0; y < im->h; y++)
+        for (int x = 0; x < im->w; x++) {
+            int r = 0, g = 0, b = 0, a = 0, cnt = 0;
+            for (int yy = 0; yy < f; yy++)
+                for (int xx = 0; xx < f; xx++) {
+                    int sx = x * f + xx, sy = y * f + yy;
+                    if (sx >= w || sy >= h) continue;
+                    const unsigned char* q = p + ((size_t)sy * w + sx) * 4;
+                    r += q[0]; g += q[1]; b += q[2]; a += q[3]; cnt++;
+                }
+            if (!cnt) cnt = 1;
+            im->px[(size_t)y * im->w + x] = ((uint32_t)(a / cnt) << 24) | ((uint32_t)(r / cnt) << 16) | ((uint32_t)(g / cnt) << 8) | (b / cnt);
+        }
+    stbi_image_free(p);
+    return im;
+}
+
+// ----------------------------------------------------------------------------------------------
+// litehtml container
+// ----------------------------------------------------------------------------------------------
+static std::mutex g_status_mx;
+static string g_status;
+static void set_status(const string& s) { std::lock_guard<std::mutex> lk(g_status_mx); g_status = s; }
+static string get_status() { std::lock_guard<std::mutex> lk(g_status_mx); return g_status; }
+
+// An <a> element that can report where its (possibly multi-line) boxes ended up after layout.
+#include <litehtml/render_item.h>
+#include <litehtml/el_anchor.h>
+class LinkEl : public litehtml::el_anchor {
+public:
+    explicit LinkEl(const std::shared_ptr<litehtml::document>& d) : litehtml::el_anchor(d) {}
+    vector<Rect> boxes() const {
+        vector<Rect> out;
+        for (auto& w : m_renders) {
+            auto ri = w.lock();
+            if (!ri) continue;
+            litehtml::position::vector bx;
+            ri->get_inline_boxes(bx);
+            litehtml::position off(0, 0, 0, 0);
+            if (ri->parent()) off = ri->parent()->get_placement();
+            if (bx.empty()) {            // block-level <a>: use its own placement
+                litehtml::position p = ri->get_placement();
+                if (p.width > 0 && p.height > 0) out.push_back({p.x, p.y, p.width, p.height});
+            }
+            for (auto& b : bx) out.push_back({b.x + off.x, b.y + off.y, b.width, b.height});
+        }
+        return out;
+    }
+};
+
+// <input>: submit/button inputs get their label as a text child so litehtml sizes and draws them;
+// text inputs are sized by CSS and get their text/caret drawn by us (see draw_top).
+class InputEl : public litehtml::html_tag {
+public:
+    explicit InputEl(const std::shared_ptr<litehtml::document>& d) : litehtml::html_tag(d) {}
+    void parse_attributes() override {
+        litehtml::html_tag::parse_attributes();
+        const char* tp = get_attr("type");
+        string t = tp ? tp : "text";
+        for (auto& c : t) c = (char)tolower((unsigned char)c);
+        if (t == "submit" || t == "button" || t == "reset") {
+            const char* v = get_attr("value");
+            string label = (v && *v) ? v : (t == "submit" ? "Submit" : t == "reset" ? "Reset" : "");
+            if (!label.empty()) appendChild(std::make_shared<litehtml::el_text>(label.c_str(), get_document()));
+        }
+    }
+};
+
+class TextareaEl : public litehtml::html_tag {
+public:
+    string initial;
+    explicit TextareaEl(const std::shared_ptr<litehtml::document>& d) : litehtml::html_tag(d) {}
+    void parse_attributes() override {
+        litehtml::html_tag::parse_attributes();
+        initial.clear();
+        for (auto& ch : m_children) { string t; ch->get_text(t); initial += t; }
+        m_children.clear();
+    }
+};
+
+class Container : public litehtml::document_container {
+public:
+    int font_px = 16, pw = 1024, ph = 768;
+    double scale = 1.25;      // text/image zoom (device scale x user zoom)
+    bool css_enabled = true;
+    bool force_serif = false;   // book mode: set the text in a serif face
+    bool images_enabled = true;
+    string load_base, disp_base, load_title;
+    int job_gen = 0;
+    std::chrono::steady_clock::time_point img_deadline;
+    int img_count = 0;
+    std::vector<Rect> clips;
+
+    string& base_for_thread() { return tl_worker ? load_base : disp_base; }
+    string key_for(const char* src, const char* baseurl) {
+        string base = (baseurl && *baseurl) ? string(baseurl) : base_for_thread();
+        return resolve_url(base, src ? src : "");
+    }
+    void ensure_image(const string& key) {
+        {
+            std::lock_guard<std::mutex> lk(img_mx);
+            if (images.count(key)) return;
+        }
+        if (!images_enabled || !tl_worker) return;
+        if (img_count >= 80 || std::chrono::steady_clock::now() > img_deadline) return;
+        img_count++;
+        set_status("Images: " + std::to_string(img_count));
+        string data;
+        std::shared_ptr<Img> im;
+        if (http_get(key, data, nullptr, nullptr, 4u << 20, 10, job_gen)) im = decode_image(data);
+        std::lock_guard<std::mutex> lk(img_mx);
+        if (img_bytes > (40u << 20)) { images.clear(); img_bytes = 0; }
+        if (im) img_bytes += im->px.size() * 4;
+        images[key] = im;
+    }
+    std::shared_ptr<Img> find_image(const string& key) {
+        if (!images_enabled) return nullptr;
+        std::lock_guard<std::mutex> lk(img_mx);
+        auto it = images.find(key);
+        return it == images.end() ? nullptr : it->second;
+    }
+
+    // --- litehtml interface ---
+    litehtml::uint_ptr create_font(const char* face, int size, int weight, litehtml::font_style italic,
+                                   unsigned int deco, litehtml::font_metrics* fm) override {
+        string fn = face ? face : "";
+        for (auto& ch : fn) ch = (char)tolower((unsigned char)ch);
+        bool mono = fn.find("mono") != string::npos || fn.find("courier") != string::npos || fn.find("consol") != string::npos;
+        bool serif = force_serif || ((fn.find("serif") != string::npos && fn.find("sans") == string::npos) || fn.find("times") != string::npos ||
+                                     fn.find("georgia") != string::npos || fn.find("garamond") != string::npos || fn.find("palatino") != string::npos ||
+                                     fn.find("cambria") != string::npos || fn.find("book") != string::npos);
+        Font* f = make_font(mono, weight >= 600, (int)lround(size * scale), deco, serif && !mono);
+        if (fm) {
+            fm->ascent = f->ascent; fm->descent = f->descent; fm->height = f->ascent + f->descent;
+            fm->x_height = f->xh; fm->draw_spaces = (italic == litehtml::font_style_italic) || deco;
+        }
+        return (litehtml::uint_ptr)f;
+    }
+    void delete_font(litehtml::uint_ptr h) override { delete (Font*)h; }
+    int text_width(const char* text, litehtml::uint_ptr h) override { return (int)ceilf(text_w((Font*)h, text)); }
+    void draw_text(litehtml::uint_ptr, const char* text, litehtml::uint_ptr h, litehtml::web_color color,
+                   const litehtml::position& pos) override {
+        Font* f = (Font*)h;
+        if (g_collect) g_items.push_back({pos.y, pos.y + pos.height});
+        int base = pos.y + f->ascent;
+        draw_str(f, text, pos.x, base, col(color), color.alpha);
+        if (f->deco) {
+            int w = (int)ceilf(text_w(f, text)), t = std::max(1, f->px / 14);
+            if (f->deco & litehtml::font_decoration_underline) fill_rect({pos.x, base + 1 + t / 2, w, t}, col(color), color.alpha);
+            if (f->deco & litehtml::font_decoration_linethrough) fill_rect({pos.x, base - f->xh / 2, w, t}, col(color), color.alpha);
+            if (f->deco & litehtml::font_decoration_overline) fill_rect({pos.x, pos.y, w, t}, col(color), color.alpha);
+        }
+    }
+    int pt_to_px(int pt) const override { return (int)lround(pt * 96.0 / 72.0); }
+    int get_default_font_size() const override { return font_px; }
+    const char* get_default_font_name() const override { return force_serif ? "serif" : "sans-serif"; }
+    void draw_list_marker(litehtml::uint_ptr, const litehtml::list_marker& m) override {
+        int r = std::max(2, std::min(m.pos.width, m.pos.height) / 2);
+        int cx = m.pos.x + m.pos.width / 2, cy = m.pos.y + m.pos.height / 2;
+        switch (m.marker_type) {
+            case litehtml::list_style_type_circle: fill_circle(cx, cy, r, col(m.color), true); break;
+            case litehtml::list_style_type_disc: fill_circle(cx, cy, r, col(m.color)); break;
+            case litehtml::list_style_type_square: fill_rect({cx - r, cy - r, 2 * r, 2 * r}, col(m.color)); break;
+            default: break;
+        }
+    }
+    void load_image(const char* src, const char* baseurl, bool) override {
+        if (!src || !*src) return;
+        ensure_image(key_for(src, baseurl));
+    }
+    void get_image_size(const char* src, const char* baseurl, litehtml::size& sz) override {
+        auto im = find_image(key_for(src, baseurl));
+        if (im) { sz.width = (int)lround(im->ow * scale); sz.height = (int)lround(im->oh * scale); } else { sz.width = 0; sz.height = 0; }
+    }
+    void draw_background(litehtml::uint_ptr, const vector<litehtml::background_paint>& bgs) override {
+        for (int i = (int)bgs.size() - 1; i >= 0; i--) {
+            const auto& bg = bgs[i];
+            if (g_collect && !bg.image.empty() && bg.clip_box.height > 0) g_items.push_back({bg.clip_box.y, bg.clip_box.y + bg.clip_box.height});
+            Rect box = isect({bg.clip_box.x, bg.clip_box.y, bg.clip_box.width, bg.clip_box.height}, FB.clip);
+            if (box.w <= 0 || box.h <= 0) continue;
+            if (i == (int)bgs.size() - 1 && bg.color.alpha > 0) fill_rect(box, col(bg.color), bg.color.alpha);
+            if (bg.image.empty()) continue;
+            auto im = find_image(key_for(bg.image.c_str(), bg.baseurl.c_str()));
+            if (!im || bg.image_size.width <= 0 || bg.image_size.height <= 0) continue;
+            int tw = bg.image_size.width, th = bg.image_size.height;
+            bool rx = bg.repeat == litehtml::background_repeat_repeat || bg.repeat == litehtml::background_repeat_repeat_x;
+            bool ry = bg.repeat == litehtml::background_repeat_repeat || bg.repeat == litehtml::background_repeat_repeat_y;
+            vector<int> sxs(box.w, -1);
+            for (int x = 0; x < box.w; x++) {
+                int dx = box.x + x - bg.position_x;
+                if (rx) dx = ((dx % tw) + tw) % tw;
+                if (dx < 0 || dx >= tw) continue;
+                sxs[x] = (int)((int64_t)dx * im->w / tw);
+            }
+            for (int y = 0; y < box.h; y++) {
+                int dy = box.y + y - bg.position_y;
+                if (ry) dy = ((dy % th) + th) % th;
+                if (dy < 0 || dy >= th) continue;
+                int sy = (int)((int64_t)dy * im->h / th);
+                const uint32_t* srow = &im->px[(size_t)sy * im->w];
+                uint32_t* drow = &FB.px[(size_t)(box.y + y) * FB.w + box.x];
+                for (int x = 0; x < box.w; x++) {
+                    if (sxs[x] < 0) continue;
+                    uint32_t s = srow[sxs[x]];
+                    blendpx(drow[x], (s >> 16) & 255, (s >> 8) & 255, s & 255, s >> 24);
+                }
+            }
+        }
+    }
+    void draw_borders(litehtml::uint_ptr, const litehtml::borders& b, const litehtml::position& p, bool) override {
+        auto side = [&](const litehtml::border& s, Rect r) {
+            if (s.width > 0 && s.style != litehtml::border_style_none && s.style != litehtml::border_style_hidden)
+                fill_rect(r, col(s.color), s.color.alpha);
+        };
+        side(b.left, {p.x, p.y, b.left.width, p.height});
+        side(b.right, {p.x + p.width - b.right.width, p.y, b.right.width, p.height});
+        side(b.top, {p.x, p.y, p.width, b.top.width});
+        side(b.bottom, {p.x, p.y + p.height - b.bottom.width, p.width, b.bottom.width});
+    }
+    void set_caption(const char* c) override { load_title = c ? c : ""; }
+    void set_base_url(const char* u) override { if (u && *u) load_base = resolve_url(load_base, u); }
+    void link(const std::shared_ptr<litehtml::document>&, const litehtml::element::ptr&) override {}
+    void on_anchor_click(const char*, const litehtml::element::ptr&) override {}
+    void set_cursor(const char*) override {}
+    void transform_text(litehtml::string& t, litehtml::text_transform tt) override {
+        if (tt == litehtml::text_transform_uppercase) for (auto& c : t) c = (char)toupper((unsigned char)c);
+        else if (tt == litehtml::text_transform_lowercase) for (auto& c : t) c = (char)tolower((unsigned char)c);
+        else if (tt == litehtml::text_transform_capitalize) { bool st = true; for (auto& c : t) { if (st) c = (char)toupper((unsigned char)c); st = (c == ' '); } }
+    }
+    void import_css(litehtml::string& text, const litehtml::string& url, litehtml::string& baseurl) override {
+        if (!css_enabled) return;
+        string full = resolve_url(baseurl.empty() ? base_for_thread() : baseurl, url);
+        {
+            std::lock_guard<std::mutex> lk(img_mx);
+            auto it = css_cache.find(full);
+            if (it != css_cache.end()) { text = it->second; baseurl = full; return; }
+        }
+        if (!tl_worker) return;
+        string data;
+        if (!http_get(full, data, nullptr, nullptr, 1536u << 10, 10, job_gen)) return;
+        {
+            std::lock_guard<std::mutex> lk(img_mx);
+            if (css_bytes > (8u << 20)) { css_cache.clear(); css_bytes = 0; }
+            css_cache[full] = data; css_bytes += data.size();
+        }
+        text = data; baseurl = full;
+    }
+    void set_clip(const litehtml::position& p, const litehtml::border_radiuses&) override {
+        clips.push_back(FB.clip);
+        FB.clip = isect(FB.clip, {p.x, p.y, p.width, p.height});
+    }
+    void del_clip() override { if (!clips.empty()) { FB.clip = clips.back(); clips.pop_back(); } }
+    void get_client_rect(litehtml::position& c) const override { c = litehtml::position(0, 0, pw, ph); }
+    litehtml::element::ptr create_element(const char* tag, const litehtml::string_map&, const std::shared_ptr<litehtml::document>& d) override {
+        if (tag && !strcmp(tag, "a")) return std::make_shared<LinkEl>(d);
+        if (tag && !strcmp(tag, "input")) return std::make_shared<InputEl>(d);
+        if (tag && !strcmp(tag, "textarea")) return std::make_shared<TextareaEl>(d);
+        return nullptr;
+    }
+    void get_media_features(litehtml::media_features& m) const override {
+        m.type = litehtml::media_type_screen; m.width = pw; m.height = ph; m.device_width = pw; m.device_height = ph;
+        m.color = 8; m.monochrome = 0; m.color_index = 256; m.resolution = 96;
+    }
+    void get_language(litehtml::string& l, litehtml::string& c) const override { l = "en"; c = "en-US"; }
+
+private:
+    std::mutex img_mx;
+    std::unordered_map<string, std::shared_ptr<Img>> images;
+    std::unordered_map<string, string> css_cache;
+    size_t img_bytes = 0, css_bytes = 0;
+};
+static Container g_cont;
+
+// settings are saved next to the app (settings.txt) so zoom and data-saving choices survive restarts
+static void load_settings() {
+    FILE* f = fopen((g_dir + "/settings.txt").c_str(), "r");
+    if (!f) return;
+    char line[256];
+    while (fgets(line, sizeof line, f)) {
+        string k = line; while (!k.empty() && (k.back() == '\n' || k.back() == '\r')) k.pop_back();
+        size_t eq = k.find('='); if (eq == string::npos) continue;
+        string key = k.substr(0, eq), v = k.substr(eq + 1);
+        if (key == "images") g_set.images = v != "0";
+        else if (key == "css") g_set.css = v != "0";
+        else if (key == "cookies") g_set.cookies = v != "0";
+        else if (key == "orient") g_set.book_cw = v == "cw";
+        else if (key == "maxkb") g_set.maxkb = std::max(100, atoi(v.c_str()));
+        else if (key == "zoom") g_set.zoom = std::max(50, std::min(300, atoi(v.c_str())));
+    }
+    fclose(f);
+}
+static void save_settings() {
+    FILE* f = fopen((g_dir + "/settings.txt").c_str(), "w");
+    if (!f) return;
+    fprintf(f, "images=%d\ncss=%d\ncookies=%d\norient=%s\nmaxkb=%d\nzoom=%d\n", g_set.images, g_set.css, g_set.cookies, g_set.book_cw ? "cw" : "ccw", g_set.maxkb, g_set.zoom);
+    fclose(f);
+}
+static void apply_settings() {
+    g_cont.images_enabled = g_set.images;
+    g_cont.css_enabled = g_set.css;
+    g_cookies_on = g_set.cookies;
+}
+
+// ----------------------------------------------------------------------------------------------
+// page loading worker
+// ----------------------------------------------------------------------------------------------
+struct Link { Rect r; string href; int field = -1; };
+struct Field {
+    string name, type, value, placeholder;
+    int form = -1; bool checked = false, text = false, submit = false;
+    bool area = false, select = false, toggle = false, file = false;
+    vector<std::pair<string, string>> opts;   // select: (value, label)
+    int sel = 0;
+    string filepath;                          // file input: chosen file
+};
+struct FormInfo { string action, method, enctype; };
+struct Post { string body, ct; };
+struct Job { int gen = 0; string url; Post post; bool reuse = false, book = false; string html, final_url; double scale = 1.25; int pw = 1024, ph = 768; };
+struct Result {
+    int gen = 0; bool ready = false, reuse = false;
+    litehtml::document::ptr doc;
+    string html, final_url, title, base, info;
+    vector<Link> links;
+    vector<Field> fields; vector<FormInfo> forms;
+    int width = 0, height = 0;
+};
+static std::mutex g_jobmx;
+static std::condition_variable g_jobcv;
+static Job g_job; static bool g_has_job = false, g_quit = false;
+static Result g_res;
+
+static string html_escape(const string& s) {
+    string o;
+    for (char c : s) { if (c == '<') o += "&lt;"; else if (c == '>') o += "&gt;"; else if (c == '&') o += "&amp;"; else o += c; }
+    return o;
+}
+static string latin1_to_utf8(const string& s) {
+    string o;
+    for (unsigned char c : s) { if (c < 0x80) o += (char)c; else { o += (char)(0xC0 | (c >> 6)); o += (char)(0x80 | (c & 0x3F)); } }
+    return o;
+}
+static string lower(string s) { for (auto& c : s) c = (char)tolower((unsigned char)c); return s; }
+static string bookmarks_path() { return g_dir + "/bookmarks.txt"; }
+struct Bookmark { string url, title; };
+static void save_bookmarks(const vector<Bookmark>& v);
+static vector<Bookmark> load_bookmarks() {
+    vector<Bookmark> v;
+    FILE* f = fopen(bookmarks_path().c_str(), "r");
+    if (!f) {   // first run: just DuckDuckGo and Wikipedia, removable like any other bookmark
+        v = {{"https://html.duckduckgo.com/html/", "DuckDuckGo"}, {"https://en.wikipedia.org/", "Wikipedia"}};
+        save_bookmarks(v);
+        return v;
+    }
+    char line[4096];
+    while (fgets(line, sizeof line, f)) {
+        string s = line;
+        while (!s.empty() && (s.back() == '\n' || s.back() == '\r')) s.pop_back();
+        size_t t = s.find('\t');
+        if (s.empty()) continue;
+        v.push_back(t == string::npos ? Bookmark{s, s} : Bookmark{s.substr(0, t), s.substr(t + 1)});
+    }
+    fclose(f);
+    return v;
+}
+static void save_bookmarks(const vector<Bookmark>& v) {
+    FILE* f = fopen(bookmarks_path().c_str(), "w");
+    if (!f) return;
+    for (auto& b : v) fprintf(f, "%s\t%s\n", b.url.c_str(), b.title.c_str());
+    fclose(f);
+}
+static string page_wrap(const string& body) {
+    return "<html><head><title>Lite Browser</title></head><body style=\"background:#fff;color:#222;font-family:sans-serif;margin:18px\">" + body + "</body></html>";
+}
+static string fmt_bytes(long long b) {
+    if (b < 1024) return std::to_string(b) + " B";
+    if (b < 10 * 1024 * 1024) return std::to_string(b / 1024) + " KB";
+    return std::to_string(b / (1024 * 1024)) + " MB";
+}
+static string urlencode(const string& s);
+static string home_html() {
+    string h = "<h1>Lite Browser</h1><p>Type a web address or search words on the bottom screen, then tap <b>Go</b>.</p><h3>Bookmarks</h3>";
+    auto bm = load_bookmarks();
+    if (bm.empty()) h += "<p>None. Press <b>Mark</b> on a page to add it.</p>";
+    for (auto& b : bm)
+        h += "<p><a href=\"" + html_escape(b.url) + "\">" + html_escape(b.title.empty() ? b.url : b.title) + "</a> &nbsp; "
+             "<a href=\"about:remove?u=" + urlencode(b.url) + "\" style=\"color:#999;font-size:smaller\">remove</a></p>";
+    h += "<p style=\"margin-top:28px\"><a href=\"about:settings\">Settings</a> &nbsp;&nbsp; <a href=\"about:help\">Help</a></p>";
+    return page_wrap(h);
+}
+static string help_html() {
+    return page_wrap("<h1>Help</h1><h3>Screens</h3><p><b>Swap</b> puts the page on the touchscreen (drag to scroll, tap links; text boxes bring up a keyboard). "
+        "<b>Wide</b> spreads the page over both screens. <b>Book</b> turns the device on its side and lays the text out as two pages: drag up/down to scroll, swipe sideways (or L/R) to turn the page, and <b>Swap</b> (or Select+B) exchanges the two pages so you can tap links on either. "
+        "<b>Keys</b> goes back to the address bar and keyboard. Select+X cycles the screens.</p>"
+        "<h3>Pad</h3><p>D-pad up/down or left stick: scroll. D-pad left/right: select the previous/next link or form control, <b>A</b> activates it. "
+        "<b>B</b>: back, <b>X</b>: forward, <b>Y</b>: reload, <b>L/R</b>: page up/down (turn the page in book mode), <b>Start</b>: home. "
+        "<b>Select</b>+L/R: zoom, Select+Y: light mode on/off, Select+Start: quit.</p>"
+        "<h3>Zoom</h3><p>Use <b>Zoom-</b> and <b>Zoom+</b>, Select+L/R, or pinch on the touchscreen.</p>"
+        "<p>There is no JavaScript: sites that need it look broken or empty. Type <b>view-source:</b> before an address to see what a site sent.</p>"
+        "<p><a href=\"about:home\">Back to the home page</a></p>");
+}
+static string settings_html() {
+    auto onoff = [](bool v, const char* key) {
+        return string("<b>") + (v ? "ON" : "OFF") + "</b> &nbsp; <a href=\"about:set?" + key + "=" + (v ? "0" : "1") + "\">turn " + (v ? "off" : "on") + "</a>";
+    };
+    string h = "<h1>Settings</h1><h3>Load less data</h3>";
+    h += "<p>Images: " + onoff(g_set.images, "images") + "</p>";
+    h += "<p>Page styles (stylesheets): " + onoff(g_set.css, "css") + "</p>";
+    h += "<p>Page size limit: <b>" + (g_set.maxkb >= 1024 ? std::to_string(g_set.maxkb / 1024) + " MB" : std::to_string(g_set.maxkb) + " KB") + "</b> &nbsp; "
+         "<a href=\"about:set?maxkb=300\">300 KB</a> &nbsp; <a href=\"about:set?maxkb=1024\">1 MB</a> &nbsp; <a href=\"about:set?maxkb=8192\">8 MB</a></p>";
+    h += "<p><a href=\"about:set?light=1\">Light mode</a> (images and styles off, 300 KB limit) &nbsp;&nbsp; <a href=\"about:set?light=0\">Normal mode</a></p>";
+    h += "<p>Downloaded this session: <b>" + fmt_bytes(g_bytes_total.load()) + "</b></p>";
+    h += "<h3>Reading</h3><p>Zoom: <b>" + std::to_string(g_set.zoom) + "%</b> &nbsp; <a href=\"about:set?zoom=100\">reset to 100%</a> (change it with Zoom- / Zoom+)</p>";
+    h += string("<p>Book mode: device turned <b>") + (g_set.book_cw ? "clockwise" : "counter-clockwise") + "</b> &nbsp; "
+         "<a href=\"about:set?orient=" + (g_set.book_cw ? "ccw" : "cw") + "\">switch to " + (g_set.book_cw ? "counter-clockwise" : "clockwise") + "</a></p>";
+    h += "<h3>Privacy</h3><p>Cookies and logins: " + onoff(g_set.cookies, "cookies") + "</p>";
+    h += "<p style=\"margin-top:28px\"><a href=\"about:home\">Home</a> &nbsp;&nbsp; <a href=\"about:help\">Help</a> &nbsp;&nbsp; <a href=\"about:quit\">Quit the browser</a></p>";
+    return page_wrap(h);
+}
+static string error_page(const string& url, const string& msg) {
+    return page_wrap("<h2>Can't open this page</h2><p>" + html_escape(url) + "</p><p><b>" + html_escape(msg) + "</b></p>");
+}
+
+// Form controls are sized in px from the current zoom (1em = 16 css px * zoom scale), so they grow with the text.
+static string master_css_for(double S) {
+    double E = 16 * S;
+    auto px = [&](double em) { return std::to_string((int)lround(em * E)) + "px"; };
+    string c = litehtml::master_css;
+    c += "\ninput { display: inline-block; width: " + px(13) + "; height: " + px(1.45) + "; padding: " + px(0.2) + " " + px(0.45) + "; border: 1px solid #767676; background-color: #ffffff; color: #000000; }\n";
+    c += "input[type=\"submit\"], input[type=\"button\"], input[type=\"reset\"] { width: auto; height: auto; padding: " + px(0.25) + " " + px(0.9) + "; background-color: #e4e4e4; border: 1px solid #6b6b6b; }\n";
+    c += "input[type=\"image\"] { width: auto; height: auto; border: 0; background-color: transparent; padding: 0; }\n";
+    c += "input[type=\"hidden\"] { display: none; }\n";
+    c += "input[type=\"checkbox\"] { width: " + px(1.05) + "; height: " + px(1.05) + "; padding: 0; margin: 0 " + px(0.35) + "; border: 1px solid #767676; background-color: #ffffff; }\n";
+    c += "input[type=\"radio\"] { width: " + px(1.05) + "; height: " + px(1.05) + "; padding: 0; margin: 0 " + px(0.35) + "; border: 0; background-color: transparent; }\n";
+    c += "input[type=\"file\"] { width: " + px(15) + "; }\n";
+    c += "textarea { display: inline-block; width: " + px(20) + "; height: " + px(5.5) + "; padding: " + px(0.2) + " " + px(0.45) + "; border: 1px solid #767676; background-color: #ffffff; color: #000000; }\n";
+    c += "select { display: inline-block; width: " + px(12) + "; height: " + px(1.45) + "; padding: " + px(0.2) + " " + px(0.45) + "; border: 1px solid #767676; background-color: #ffffff; color: #000000; }\n";
+    c += "button { padding: " + px(0.25) + " " + px(0.9) + "; border: 1px solid #6b6b6b; background-color: #e4e4e4; color: #000000; }\n";
+    return c;
+}
+static void run_job(const Job& j) {
+    g_cont.job_gen = j.gen;
+    g_job_bytes = 0;
+    g_cont.img_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+    g_cont.img_count = 0;
+    string html, final_url = j.url, ctype, info;
+    if (j.reuse) { html = j.html; final_url = j.final_url; }
+    else if (j.url == "about:home") { html = home_html(); final_url = "about:home"; }
+    else if (j.url == "about:settings") { html = settings_html(); final_url = "about:settings"; }
+    else if (j.url == "about:help") { html = help_html(); final_url = "about:help"; }
+    else {
+        set_status("Loading...");
+        string err, body;
+        long status = 0;
+        bool vs = j.url.rfind("view-source:", 0) == 0;
+        string fetch_url = vs ? j.url.substr(12) : j.url;
+        if (!http_get(fetch_url, body, &final_url, &ctype, (size_t)std::max(100, g_set.maxkb) * 1024, 25, j.gen, &err, j.post.body.empty() ? nullptr : &j.post.body, j.post.ct.empty() ? nullptr : &j.post.ct, &status)) {
+            if (g_gen.load() != j.gen) return;
+            info = status ? "HTTP " + std::to_string(status) : "no response";
+            if (!body.empty() && err.rfind("HTTP", 0) == 0 && !vs) {   // show the server's own error page, with a banner
+                html = "<div style=\"background:#fde8e8;color:#900;padding:8px;margin:6px;font-family:sans-serif\"><b>" + html_escape(err) +
+                       "</b> - the server refused this request. Some sites (Reddit, Cloudflare-protected sites) block small or non-mainstream browsers.</div>" + body;
+            } else html = error_page(j.url, err);
+        } else if (vs) {
+            info = "HTTP " + std::to_string(status) + " (source)";
+            html = page_wrap("<p style=\"font-family:sans-serif\"><b>Source of " + html_escape(final_url) + "</b><br>HTTP " + std::to_string(status) +
+                             ", " + html_escape(ctype) + ", " + std::to_string(body.size()) + " bytes" + (body.size() > 200000 ? " (showing the first 200000)" : "") +
+                             "</p><pre style=\"font-size:13px\">" + html_escape(body.substr(0, 200000)) + "</pre>");
+            final_url = "view-source:" + final_url;
+        } else {
+            info = "HTTP " + std::to_string(status);
+            if (tl_truncated) body = "<div style=\"background:#fff3cd;color:#664d03;padding:8px;margin:6px;font-family:sans-serif\">Page cut off at the size limit (" + std::to_string(g_set.maxkb) + " KB). Raise it in Settings to load the rest.</div>" + body;
+            string lc = lower(ctype);
+            if (lc.rfind("image/", 0) == 0) html = page_wrap("<img src=\"" + html_escape(final_url) + "\">");
+            else if (lc.rfind("text/plain", 0) == 0) html = page_wrap("<pre>" + html_escape(body) + "</pre>");
+            else if (lc.empty() || lc.find("html") != string::npos || lc.find("xml") != string::npos) {
+                string head = lower(body.substr(0, 2048));
+                if (lc.find("iso-8859") != string::npos || lc.find("1252") != string::npos || head.find("charset=iso-8859") != string::npos ||
+                    head.find("charset=windows-125") != string::npos || head.find("charset=\"iso-8859") != string::npos)
+                    body = latin1_to_utf8(body);
+                html = body;
+            } else html = error_page(final_url, "Can't display content of type " + ctype);
+        }
+    }
+    if (g_gen.load() != j.gen) return;
+    set_status("Laying out...");
+    g_cont.font_px = 16; g_cont.scale = j.scale; g_cont.force_serif = j.book; g_cont.pw = j.pw; g_cont.ph = j.ph;
+    g_cont.load_base = final_url; g_cont.load_title.clear();
+    string master = master_css_for(j.scale);
+    auto doc = litehtml::document::createFromString(html.c_str(), &g_cont, master.c_str());
+    if (!doc) return;
+    doc->render(j.pw);
+    bool empty_page = false;
+    {   // blank-page diagnosis: no visible text at all usually means "needs JavaScript" or a block page
+        string all; doc->root()->get_text(all);
+        size_t vis = 0; for (unsigned char c : all) if (!isspace(c)) vis++;
+        empty_page = vis < 12 && j.url.rfind("view-source:", 0) != 0;
+    }
+    if (empty_page) {
+        string note = page_wrap("<h2>This page has no visible content</h2><p>That usually means the site draws everything with JavaScript "
+                                "(which this browser can't run) or that it blocked the request.</p><p>" + html_escape(info) +
+                                "</p><p><a href=\"view-source:" + html_escape(final_url) + "\">Show the page source</a></p>"
+                                "<p>Sites that work best serve plain HTML: try a text/lite version of the site.</p>");
+        auto d2 = litehtml::document::createFromString(note.c_str(), &g_cont, master.c_str());
+        if (d2) { d2->render(j.pw); doc = d2; }
+    }
+    Result r;
+    r.gen = j.gen; r.doc = doc; r.html = html; r.final_url = final_url; r.title = g_cont.load_title; r.base = g_cont.load_base;
+    r.width = doc->width(); r.height = doc->height();
+    if (!j.reuse && info.rfind("HTTP", 0) == 0 && info.find("(source)") == string::npos) info += " - " + fmt_bytes(g_job_bytes.load()) + " transferred";
+    r.info = info; r.reuse = j.reuse;
+    if (empty_page) r.info += (r.info.empty() ? "" : " - ") + string("page is empty");
+    try {
+        auto els = doc->root()->select_all("a");
+        for (auto& el : els) {
+            const char* href = el->get_attr("href");
+            if (!href || !*href) continue;
+            auto* le = dynamic_cast<LinkEl*>(el.get());
+            if (!le) continue;
+            auto bx = le->boxes();
+            // one entry per link: its first box, unioned with following boxes on the same line
+            if (bx.empty()) continue;
+            Rect u = bx[0];
+            for (size_t i = 1; i < bx.size(); i++) if (bx[i].y == u.y) { int x1 = std::max(u.x + u.w, bx[i].x + bx[i].w); u.x = std::min(u.x, bx[i].x); u.w = x1 - u.x; }
+            if (u.w < 2 || u.h < 2) continue;
+            r.links.push_back({u, href});
+        }
+        // forms and their controls
+        auto formList = doc->root()->select_all("form");
+        vector<litehtml::element::ptr> formEls(formList.begin(), formList.end());
+        for (auto& fe : formEls) {
+            FormInfo fi; const char* a = fe->get_attr("action"); const char* m = fe->get_attr("method");
+            const char* en = fe->get_attr("enctype");
+            fi.action = a ? a : ""; fi.method = lower(m ? m : "get"); fi.enctype = lower(en ? en : "");
+            r.forms.push_back(fi);
+        }
+        auto formOf = [&](const litehtml::element::ptr& el) -> int {
+            for (auto p = el->parent(); p; p = p->parent()) {
+                const char* tn = p->get_tagName();
+                if (tn && !strcmp(tn, "form"))
+                    for (size_t i = 0; i < formEls.size(); i++) if (formEls[i] == p) return (int)i;
+            }
+            return -1;
+        };
+        vector<litehtml::element*> felems;   // parallel to r.fields, used to restore document order
+        static const char* tags[] = {"input", "button", "textarea", "select"};
+        for (int pass = 0; pass < 4; pass++) {
+            auto els = doc->root()->select_all(tags[pass]);
+            for (auto& el : els) {
+                const char* tp = el->get_attr("type");
+                string t = lower(tp ? tp : (pass == 0 ? "text" : "submit"));
+                Field f; const char* nm = el->get_attr("name"); const char* vl = el->get_attr("value"); const char* ph = el->get_attr("placeholder");
+                f.name = nm ? nm : ""; f.value = vl ? vl : ""; f.placeholder = ph ? ph : "";
+                f.type = t; f.form = formOf(el); f.checked = el->get_attr("checked") != nullptr;
+                if (pass == 0) {
+                    f.text = (t == "text" || t == "search" || t == "url" || t == "email" || t == "tel" || t == "number" || t == "password");
+                    f.submit = (t == "submit" || t == "image");
+                    f.toggle = (t == "checkbox" || t == "radio");
+                    f.file = (t == "file");
+                } else if (pass == 1) f.submit = (t == "submit");
+                else if (pass == 2) {
+                    f.area = f.text = true; f.type = "textarea";
+                    if (auto* te = dynamic_cast<TextareaEl*>(el.get())) f.value = te->initial;
+                    if (!f.value.empty() && f.value[0] == '\n') f.value.erase(0, 1);
+                } else {
+                    f.select = true; f.type = "select";
+                    for (auto& oe : el->select_all("option")) {
+                        string label; oe->get_text(label);
+                        size_t a0 = label.find_first_not_of(" \t\r\n"), b0 = label.find_last_not_of(" \t\r\n");
+                        label = a0 == string::npos ? "" : label.substr(a0, b0 - a0 + 1);
+                        const char* ov = oe->get_attr("value");
+                        if (oe->get_attr("selected")) f.sel = (int)f.opts.size();
+                        f.opts.push_back({ov ? ov : label, label});
+                    }
+                    if (f.opts.empty()) continue;
+                    f.value = f.opts[f.sel].first;
+                }
+                bool keep = f.text || f.submit || f.toggle || f.file || f.select || t == "hidden";
+                if (!keep) continue;
+                int fi = (int)r.fields.size();
+                r.fields.push_back(f); felems.push_back(el.get());
+                if (t != "hidden") {
+                    auto p = el->get_placement();
+                    if (p.width >= 6 && p.height >= 6) r.links.push_back({Rect{p.x, p.y, p.width, p.height}, "", fi});
+                }
+            }
+        }
+        {   // sort fields into document order (forms are submitted in page order), then fix the links' field indices
+            std::unordered_map<litehtml::element*, int> ord; int n = 0;
+            std::function<void(const litehtml::element::ptr&)> walk = [&](const litehtml::element::ptr& e) {
+                ord[e.get()] = n++;
+                for (auto& c : e->children()) walk(c);
+            };
+            walk(doc->root());
+            vector<int> idx(r.fields.size());
+            std::iota(idx.begin(), idx.end(), 0);
+            std::stable_sort(idx.begin(), idx.end(), [&](int a, int b) { return ord[felems[a]] < ord[felems[b]]; });
+            vector<int> newpos(idx.size());
+            vector<Field> sorted;
+            for (size_t k = 0; k < idx.size(); k++) { newpos[idx[k]] = (int)k; sorted.push_back(r.fields[idx[k]]); }
+            r.fields = std::move(sorted);
+            for (auto& l : r.links) if (l.field >= 0) l.field = newpos[l.field];
+        }
+    } catch (...) {}
+    std::sort(r.links.begin(), r.links.end(), [](const Link& a, const Link& b) { return a.r.y != b.r.y ? a.r.y < b.r.y : a.r.x < b.r.x; });
+    r.ready = true;
+    if (g_gen.load() != j.gen) return;
+    std::lock_guard<std::mutex> lk(g_jobmx);
+    g_res = std::move(r);
+}
+static void worker_main() {
+    tl_worker = true;
+    for (;;) {
+        Job j;
+        {
+            std::unique_lock<std::mutex> lk(g_jobmx);
+            g_jobcv.wait(lk, [] { return g_quit || g_has_job; });
+            if (g_quit) return;
+            j = g_job; g_has_job = false;
+        }
+        try { run_job(j); } catch (...) { LOG("job crashed"); }
+    }
+}
+static void post_job(const Job& j) {
+    std::lock_guard<std::mutex> lk(g_jobmx);
+    g_job = j; g_has_job = true;
+    g_jobcv.notify_one();
+}
+
+// ----------------------------------------------------------------------------------------------
+// app state / UI
+// ----------------------------------------------------------------------------------------------
+struct HistEntry { string url; int scroll_y = 0; Post post; };
+static vector<HistEntry> hist;
+static int hidx = -1;
+
+static SDL_Window* win = nullptr;
+static SDL_Renderer* ren = nullptr;
+static SDL_Texture* tex = nullptr;
+static Rect topP, botP;
+static int winW = 0, winH = 0, outW = 0, outH = 0;
+static float U = 1.0f;
+
+static litehtml::document::ptr doc;
+static string cur_html, cur_final, cur_title, cur_info;
+static vector<Link> links;
+static vector<Field> g_fields;
+static vector<FormInfo> g_forms;
+static bool chooser_on = false;   // dropdown / file-picker list is open
+static int field_active = -1;   // index into g_fields of the text field being typed into, or -1 (address bar)
+static int focus_link = -1;
+static int page_w = 0, page_h = 0, scroll_x = 0, scroll_y = 0;
+static int font_px = 20;      // effective px of default text (for drawing form values)
+static int g_base_px = 20;    // default text size at 100% zoom (scaled to the panel)
+static double zoom_scale() { return g_set.zoom / 100.0 * g_base_px / 16.0; }
+static bool book_mode = false;   // device on its side: two rotated pages
+static bool g_book_swap = false;   // book mode: put the other page on the touchscreen
+static bool book_need_snap = false;   // after a free scroll, settle the page top on a line
+static int book_break(int s);
+static void book_goto(int y);
+static int pending_scroll = 0;   // scroll position to apply when the next page arrives
+static bool loading = false, top_dirty = true, bot_dirty = true;
+static string addr; static bool addr_fresh = true;
+static bool sym_mode = false, shift_on = false;
+static bool run = true;
+static string msg;  // transient message in the status row
+static Uint32 msg_until = 0;
+
+static void say(const string& s) { msg = s; msg_until = SDL_GetTicks() + 3000; bot_dirty = true; }
+
+static string urlencode(const string& s) {
+    string o; char b[4];
+    for (unsigned char c : s) {
+        if (isalnum(c) || c == '-' || c == '_' || c == '.' || c == '~') o += (char)c;
+        else if (c == ' ') o += '+';
+        else { snprintf(b, sizeof b, "%%%02X", c); o += b; }
+    }
+    return o;
+}
+static string normalize_input(string s) {
+    size_t a = s.find_first_not_of(" \t\r\n"), b = s.find_last_not_of(" \t\r\n");
+    if (a == string::npos) return "";
+    s = s.substr(a, b - a + 1);
+    if (s.rfind("about:", 0) == 0 || s.find("://") != string::npos) return s;
+    bool space = s.find(' ') != string::npos;
+    bool dot = s.find('.') != string::npos || s.rfind("localhost", 0) == 0;
+    if (space || !dot) return "https://html.duckduckgo.com/html/?q=" + urlencode(s);
+    return "https://" + s;
+}
+
+static void start_load(const string& url, bool reuse, const Post& post = Post()) {
+    Job j;
+    j.gen = ++g_gen;
+    j.url = url; j.post = post; j.reuse = reuse; j.scale = zoom_scale(); j.book = book_mode; j.pw = topP.w; j.ph = topP.h;
+    if (reuse) { j.html = cur_html; j.final_url = cur_final; }
+    loading = true; bot_dirty = true;
+    post_job(j);
+}
+static string urldecode(const string& s) {
+    string o;
+    for (size_t i = 0; i < s.size(); i++) {
+        if (s[i] == '%' && i + 2 < s.size() + 0 && isxdigit((unsigned char)s[i + 1]) && isxdigit((unsigned char)s[i + 2])) { o += (char)strtol(s.substr(i + 1, 2).c_str(), nullptr, 16); i += 2; }
+        else if (s[i] == '+') o += ' ';
+        else o += s[i];
+    }
+    return o;
+}
+static string query_get(const string& url, const string& key) {
+    size_t q = url.find('?');
+    if (q == string::npos) return "";
+    size_t p = q + 1;
+    while (p <= url.size()) {
+        size_t e = url.find('&', p); if (e == string::npos) e = url.size();
+        string kv = url.substr(p, e - p); size_t eq = kv.find('=');
+        if (kv.substr(0, eq) == key) return eq == string::npos ? "" : kv.substr(eq + 1);
+        p = e + 1;
+    }
+    return "";
+}
+static void apply_settings();
+static void save_settings();
+static void zoom_to(int pct);
+static void navigate(const string& url, bool push = true, const Post& post = Post());
+static void handle_about_action(const string& url) {
+    if (url == "about:quit") { run = false; return; }
+    if (url.rfind("about:remove?", 0) == 0) {
+        string u = urldecode(query_get(url, "u"));
+        auto bm = load_bookmarks();
+        for (size_t i = 0; i < bm.size(); i++) if (bm[i].url == u) { bm.erase(bm.begin() + i); break; }
+        save_bookmarks(bm);
+        say("Bookmark removed");
+        navigate("about:home", false);
+        return;
+    }
+    if (url.rfind("about:set?", 0) == 0) {
+        auto b = [&](const char* k, bool& v) { string x = query_get(url, k); if (!x.empty()) v = x != "0"; };
+        b("images", g_set.images); b("css", g_set.css); b("cookies", g_set.cookies);
+        string o = query_get(url, "orient"); if (!o.empty()) g_set.book_cw = (o == "cw");
+        string mk = query_get(url, "maxkb"); if (!mk.empty()) g_set.maxkb = std::max(100, atoi(mk.c_str()));
+        string z = query_get(url, "zoom"); if (!z.empty()) { int p = atoi(z.c_str()); g_set.zoom = 0; zoom_to(p); }
+        string l = query_get(url, "light");
+        if (!l.empty()) { bool on = l != "0"; g_set.images = !on; g_set.css = !on; g_set.maxkb = on ? 300 : 8192; }
+        save_settings(); apply_settings();
+        navigate("about:settings", false);
+    }
+}
+static void navigate(const string& url, bool push, const Post& post) {
+    if (url.empty()) return;
+    if (url == "about:quit" || url.rfind("about:set?", 0) == 0 || url.rfind("about:remove?", 0) == 0) { handle_about_action(url); return; }
+    pending_scroll = 0;
+    if (push) {
+        if (hidx >= 0 && hidx < (int)hist.size()) hist[hidx].scroll_y = scroll_y;
+        hist.resize(hidx + 1);
+        hist.push_back({url, 0, post});
+        hidx = (int)hist.size() - 1;
+    }
+    addr = url.rfind("about:", 0) == 0 ? "" : url; addr_fresh = true;
+    set_status("Loading...");
+    start_load(url, false, post);
+}
+static void go_back() { if (hidx > 0) { hist[hidx].scroll_y = scroll_y; hidx--; navigate(hist[hidx].url, false, hist[hidx].post); pending_scroll = hist[hidx].scroll_y; } }
+static void go_fwd() { if (hidx + 1 < (int)hist.size()) { hist[hidx].scroll_y = scroll_y; hidx++; navigate(hist[hidx].url, false, hist[hidx].post); pending_scroll = hist[hidx].scroll_y; } }
+static void reload() { if (hidx >= 0) { int keep = scroll_y; navigate(hist[hidx].url, false, hist[hidx].post); pending_scroll = keep; } }
+static void save_settings();
+static void zoom_to(int pct) {
+    static const int ZL[] = {50, 60, 70, 80, 90, 100, 115, 130, 150, 175, 200, 250, 300};
+    pct = std::max(50, std::min(300, pct));
+    if (pct == g_set.zoom) return;
+    g_set.zoom = pct;
+    font_px = (int)lround(16 * zoom_scale());
+    save_settings();
+    if (doc) { pending_scroll = scroll_y; start_load(cur_final, true); }
+    say("Zoom " + std::to_string(pct) + "%");
+    (void)ZL;
+}
+static void zoom(int d) {
+    static const int ZL[] = {50, 60, 70, 80, 90, 100, 115, 130, 150, 175, 200, 250, 300};
+    int n = (int)(sizeof ZL / sizeof ZL[0]), i = 0;
+    for (int k = 0; k < n; k++) if (ZL[k] <= g_set.zoom) i = k;      // nearest step at or below the current zoom
+    if (d > 0 && ZL[i] < g_set.zoom) i = std::min(n - 1, i + 1);     // (a pinch can land between steps)
+    else if (d > 0) i = std::min(n - 1, i + 1);
+    else if (d < 0 && ZL[i] == g_set.zoom) i = std::max(0, i - 1);
+    zoom_to(ZL[i]);
+}
+static void toggle_bookmark() {
+    if (hidx < 0) return;
+    string url = hist[hidx].url;
+    if (url.rfind("about:", 0) == 0) return;
+    auto bm = load_bookmarks();
+    for (size_t i = 0; i < bm.size(); i++)
+        if (bm[i].url == url) { bm.erase(bm.begin() + i); save_bookmarks(bm); say("Bookmark removed"); return; }
+    bm.push_back({url, cur_title.empty() ? url : cur_title});
+    save_bookmarks(bm);
+    say("Bookmarked");
+}
+static void clamp_scroll() {
+    if (book_mode) { scroll_x = 0; scroll_y = std::max(0, std::min(scroll_y, std::max(0, page_h - 1))); return; }
+    int maxy = std::max(0, page_h - topP.h), maxx = std::max(0, page_w - topP.w);
+    scroll_y = std::max(0, std::min(maxy, scroll_y));
+    scroll_x = std::max(0, std::min(maxx, scroll_x));
+}
+static void ensure_focus_visible() {
+    if (focus_link < 0 || focus_link >= (int)links.size()) return;
+    if (book_mode) {
+        int y = links[focus_link].r.y, e1 = book_break(book_break(scroll_y));
+        if (y < scroll_y || y >= e1) book_goto(y);
+        top_dirty = true;
+        return;
+    }
+    const Rect& r = links[focus_link].r;
+    if (r.y < scroll_y + 20) scroll_y = r.y - topP.h / 4;
+    else if (r.y + r.h > scroll_y + topP.h - 20) scroll_y = r.y + r.h - topP.h * 3 / 4;
+    if (r.x < scroll_x) scroll_x = r.x - 20;
+    else if (r.x + r.w > scroll_x + topP.w) scroll_x = r.x + r.w - topP.w + 20;
+    clamp_scroll();
+}
+static void move_focus(int d) {
+    if (links.empty()) return;
+    if (focus_link < 0) {
+        // start with the first link that is visible
+        focus_link = 0;
+        for (size_t i = 0; i < links.size(); i++) if (links[i].r.y >= scroll_y) { focus_link = (int)i; break; }
+    } else focus_link = std::max(0, std::min((int)links.size() - 1, focus_link + d));
+    ensure_focus_visible(); top_dirty = true;
+}
+static void activate_field(int fi);
+static void submit_form(int form, int submit_field);
+static void toggle_field(int fi);
+static void open_chooser_select(int fi);
+static void open_chooser_file(int fi);
+static void open_focus() {
+    if (focus_link < 0 || focus_link >= (int)links.size()) return;
+    int fld = links[focus_link].field;
+    if (fld >= 0 && fld < (int)g_fields.size()) {
+        if (g_fields[fld].text) activate_field(fld);
+        else if (g_fields[fld].submit) submit_form(g_fields[fld].form, fld);
+        else if (g_fields[fld].toggle) toggle_field(fld);
+        else if (g_fields[fld].select) open_chooser_select(fld);
+        else if (g_fields[fld].file) open_chooser_file(fld);
+        return;
+    }
+    string href = links[focus_link].href;
+    if (href.empty()) return;
+    if (href[0] == '#') return;
+    if (lower(href).rfind("javascript:", 0) == 0 || lower(href).rfind("mailto:", 0) == 0) { say("Link not supported"); return; }
+    navigate(resolve_url(g_cont.disp_base, href));
+}
+
+// --- keyboard -----------------------------------------------------------------------------
+enum { K_CHAR, K_SHIFT, K_BKSP, K_SYM, K_SPACE, K_GO, K_TEXT, K_CLEAR, K_HIDE, K_ENTER };
+struct Key { string label, out; float w; int kind; };
+struct KeyRect { Rect r; Key k; };
+static vector<KeyRect> keys, okeys;   // okeys: on-page-screen keyboard used in touch-browse mode while typing into a field
+static Rect ovR;
+struct Btn { Rect r; string label; int id; };
+static vector<Btn> btns, tbtns, bbtns;   // bbtns: book-mode toolbar, in the rotated page's own coordinates
+static Rect addrR, statusR, kbR;
+enum { B_BACK, B_FWD, B_RELOAD, B_HOME, B_MARK, B_ZM, B_ZP, B_SWAP, B_QUIT, B_WIDE, B_KEYS, B_BOOK, B_FLIP, B_BSWAP };
+static Rect physTouch, physOther, pageArea, barR;   // physical panels; page area; touch-mode toolbar
+static bool span_mode = false;                      // touch mode + page spans both screens (no keyboard)
+static bool touch_mode = false;
+static bool kb_overlay() { return touch_mode && !span_mode && field_active >= 0; }
+//                     // page on the touchscreen (tap/drag), keyboard on the other screen
+
+static vector<vector<Key>> key_rows() {
+    vector<vector<Key>> rows;
+    auto chars = [](const char* s, bool up) { vector<Key> r; for (const char* p = s; *p; p++) { string c(1, (char)(up ? toupper((unsigned char)*p) : *p)); r.push_back({c, c, 1, K_CHAR}); } return r; };
+    if (!sym_mode) {
+        rows.push_back(chars("1234567890", false));
+        rows.push_back(chars("qwertyuiop", shift_on));
+        { auto r = chars("asdfghjkl", shift_on); r.push_back({"-", "-", 1, K_CHAR}); rows.push_back(r); }
+        { vector<Key> r; r.push_back({"Shift", "", 1.5f, K_SHIFT}); auto c = chars("zxcvbnm", shift_on); r.insert(r.end(), c.begin(), c.end()); r.push_back({"Del", "", 1.5f, K_BKSP}); rows.push_back(r); }
+    } else {
+        rows.push_back(chars("1234567890", false));
+        rows.push_back(chars(":/?=&%#@!+", false));
+        rows.push_back(chars("_~.,;'()*$", false));
+        { vector<Key> r; r.push_back({"Clear", "", 1.5f, K_CLEAR}); auto c = chars("\"<>[]{}", false); r.insert(r.end(), c.begin(), c.end()); r.push_back({"Del", "", 1.5f, K_BKSP}); rows.push_back(r); }
+    }
+    Key second = field_active >= 0 ? Key{touch_mode ? "Hide" : "Addr", "", 1.5f, K_HIDE} : Key{".com", ".com", 1.5f, K_TEXT};
+    rows.push_back({{sym_mode ? "abc" : "?123", "", 1.5f, K_SYM}, second, {"/", "/", 1, K_CHAR},
+                    {"space", " ", 3, K_SPACE},
+                    (field_active >= 0 && g_fields[field_active].area) ? Key{"Enter", "\n", 1.5f, K_ENTER} : Key{".", ".", 1, K_CHAR}, {"Go", "", 2, K_GO}});
+    return rows;
+}
+static void build_keys(const Rect& kb, vector<KeyRect>& out) {
+    int g = std::max(2, (int)(5 * U));
+    out.clear();
+    auto rows = key_rows();
+    int nr = (int)rows.size(), kh = (kb.h - g * (nr - 1)) / nr;
+    for (int r = 0; r < nr; r++) {
+        float tot = 0; for (auto& k : rows[r]) tot += k.w;
+        float unit = (kb.w - g * (int)(rows[r].size() - 1)) / tot;
+        float x = (float)kb.x;
+        for (auto& k : rows[r]) {
+            int w = (int)(unit * k.w);
+            out.push_back({Rect{(int)x, kb.y + r * (kh + g), w, kh}, k});
+            x += w + g;
+        }
+    }
+}
+static void layout_ui() {
+    int PW = botP.w, PH = botP.h;
+    int m = (int)(8 * U), g = std::max(2, (int)(5 * U));
+    int y = m;
+    addrR = {botP.x + m, botP.y + y, PW - 2 * m, (int)(56 * U)}; y += addrR.h + g;
+    int bh = (int)(46 * U);
+    btns.clear();
+    struct { const char* l; int id; } bd[] = {{"Back", B_BACK}, {"Fwd", B_FWD}, {"Reload", B_RELOAD}, {"Home", B_HOME}, {"Mark", B_MARK},
+                                              {"Zoom-", B_ZM}, {"Zoom+", B_ZP}, {"Swap", B_SWAP}, {"Book", B_BOOK}, {"Quit", B_QUIT}};
+    int n = 10, bw = (PW - 2 * m - g * (n - 1)) / n;
+    for (int i = 0; i < n; i++) btns.push_back({Rect{botP.x + m + i * (bw + g), botP.y + y, bw, bh}, bd[i].l, bd[i].id});
+    y += bh + g;
+    statusR = {botP.x + m, botP.y + y, PW - 2 * m, (int)(28 * U)}; y += statusR.h + g;
+    kbR = {botP.x + m, botP.y + y, PW - 2 * m, PH - y - m};
+    build_keys(kbR, keys);
+}
+struct BookGeo { int PWv, PHv, M, bar, Ht, textW; };
+static BookGeo bgeo() {   // one portrait page = one screen turned 90 degrees
+    BookGeo g;
+    g.PWv = physTouch.h; g.PHv = physTouch.w;
+    g.M = std::max(16, (int)(34 * U)); g.bar = (int)(64 * U);
+    g.textW = g.PWv - 2 * g.M; g.Ht = g.PHv - g.bar - 2 * g.M;
+    return g;
+}
+static vector<int> g_bstack;   // starts of the spreads before the current one
+static int book_break(int s) {   // where the page that starts at doc-y `s` ends: never in the middle of a line or image if avoidable
+    int H = bgeo().Ht, e = s + H;
+    if (e >= page_h) return page_h;
+    int best = INT_MAX;
+    auto it = std::lower_bound(g_items.begin(), g_items.end(), std::make_pair(s + 1, INT_MIN));
+    for (; it != g_items.end() && it->first < e; ++it) if (it->second > e) best = std::min(best, it->first);
+    if (best != INT_MAX && best > s + H / 3) e = best;
+    return e;
+}
+static void book_goto(int y) {   // make the spread containing doc-y current
+    g_bstack.clear();
+    int s = 0;
+    for (int guard = 0; guard < 200000; guard++) {
+        int e0 = book_break(s), e1 = book_break(e0);
+        if (y < e1 || e1 >= page_h || e1 <= s) break;
+        g_bstack.push_back(s); s = e1;
+    }
+    scroll_y = s;
+}
+static void book_next() {
+    int e0 = book_break(scroll_y), e1 = book_break(e0);
+    if (e1 >= page_h) { say("End of page"); return; }
+    g_bstack.push_back(scroll_y); scroll_y = e1; focus_link = -1; top_dirty = true;
+}
+static int snap_line(int y) {   // move y up to the top of the text line / image it falls in (so a page never starts mid-line)
+    int Ht = bgeo().Ht, best = y;
+    auto it = std::upper_bound(g_items.begin(), g_items.end(), std::make_pair(y, INT_MAX));
+    while (it != g_items.begin()) {
+        --it;
+        if (it->first < y - Ht) break;
+        if (it->second > y) best = std::min(best, it->first);
+    }
+    return (y - best > Ht / 2) ? y : best;
+}
+static void book_prev() {
+    if (!g_bstack.empty()) { scroll_y = g_bstack.back(); g_bstack.pop_back(); }
+    else if (scroll_y > 0) scroll_y = scroll_y > 2 * bgeo().Ht ? snap_line(scroll_y - 2 * bgeo().Ht) : 0;   // after free scrolling: back about one spread
+    else { say("Start of page"); return; }
+    focus_link = -1; top_dirty = true;
+}
+static void collect_items() {   // dry run of the page drawing that records where every text line / image is
+    g_items.clear();
+    if (!doc) return;
+    g_collect = true;
+    Rect sc = FB.clip; FB.clip = Rect{0, 0, 0, 0};
+    litehtml::position clip(0, 0, std::max(page_w, 1) + 64, page_h + 64);
+    g_cont.clips.clear();
+    doc->draw(0, 0, 0, &clip);
+    FB.clip = sc; g_collect = false;
+    std::sort(g_items.begin(), g_items.end());
+}
+static void layout_toolbar() {
+    tbtns.clear(); bbtns.clear();
+    if (book_mode) {   // the toolbar lives at the bottom of the (rotated) touch page, in page coordinates
+        auto g = bgeo();
+        int gp = std::max(2, (int)(5 * U)), m = (int)(6 * U);
+        struct { const char* l; int id; } d[] = {{"Back", B_BACK}, {"Fwd", B_FWD}, {"Home", B_HOME}, {"Mark", B_MARK}, {"Zoom-", B_ZM}, {"Zoom+", B_ZP}, {"Swap", B_BSWAP}, {"Flip", B_FLIP}, {"Exit", B_KEYS}};
+        int n = 9, bw = (g.PWv - 2 * m - gp * (n - 1)) / n;
+        for (int i = 0; i < n; i++) bbtns.push_back({Rect{m + i * (bw + gp), g.PHv - g.bar + m, bw, g.bar - 2 * m}, d[i].l, d[i].id});
+        return;
+    }
+    if (!touch_mode) return;
+    int g = std::max(2, (int)(5 * U)), m = (int)(6 * U);
+    struct { const char* l; int id; } d[] = {{"Back", B_BACK}, {"Fwd", B_FWD}, {"Reload", B_RELOAD}, {"Home", B_HOME}, {"Mark", B_MARK},
+                                             {"Zoom-", B_ZM}, {"Zoom+", B_ZP}, {span_mode ? "Split" : "Wide", B_WIDE}, {"Book", B_BOOK}, {"Keys", B_KEYS}};
+    int n = 10, bw = (barR.w - 2 * m - g * (n - 1)) / n;
+    for (int i = 0; i < n; i++) tbtns.push_back({Rect{barR.x + m + i * (bw + g), barR.y + m, bw, barR.h - 2 * m}, d[i].l, d[i].id});
+}
+// mode 0: page on top screen, keyboard on touchscreen.  1: page on touchscreen (tap/drag), keyboard on the other screen.
+// mode 2: page spans both screens (no keyboard), scroll/tap on the touchscreen.
+static void apply_layout() {
+    ovR = Rect();
+    if (!touch_mode) { pageArea = physOther; topP = physOther; botP = physTouch; barR = Rect(); }
+    else {
+        int bh = (int)(64 * U);
+        barR = {physTouch.x, physTouch.y + physTouch.h - bh, physTouch.w, bh};
+        if (book_mode) {
+            auto g = bgeo();
+            pageArea = physOther; topP = {0, 0, g.textW, g.Ht}; barR = Rect(); botP = Rect();
+        } else if (!span_mode) {
+            pageArea = physTouch;
+            int kbH = field_active >= 0 ? (int)(physTouch.h * 0.46f) : 0;   // keyboard overlay while typing into a page field
+            topP = {physTouch.x, physTouch.y, physTouch.w, physTouch.h - bh - kbH};
+            if (kbH) ovR = {physTouch.x, physTouch.y + physTouch.h - bh - kbH, physTouch.w, kbH};
+            botP = physOther;
+        } else {
+            pageArea = physOther;
+            topP = {physOther.x, physOther.y, physOther.w, physOther.h + physTouch.h - bh};   // virtual tall viewport
+            botP = Rect();
+        }
+    }
+    if (botP.w > 0) layout_ui();
+    okeys.clear();
+    if (kb_overlay()) build_keys(ovR, okeys);
+    layout_toolbar(); clamp_scroll();
+    FB.clip = {0, 0, FB.w, FB.h};
+    fill_rect(FB.clip, 0x000000);
+    top_dirty = bot_dirty = true;
+}
+static void set_mode(int m) {
+    bool was_book = book_mode;
+    touch_mode = m != 0; span_mode = m == 2; book_mode = m == 3;
+    if (span_mode || book_mode) { field_active = -1; chooser_on = false; }     // no keyboard / lists in these modes
+    apply_layout();
+    if (was_book != book_mode && doc) { pending_scroll = scroll_y; start_load(cur_final, true); }   // the text width changes
+    LOG("layout: %s", !touch_mode ? "normal (keyboard on touchscreen)" : book_mode ? "book (device on its side)" : span_mode ? "wide (page across both screens)" : "touch-browse (page on touchscreen)");
+}
+static void cycle_mode() { set_mode(!touch_mode ? 1 : book_mode ? 0 : span_mode ? 3 : 2); }
+static void relayout_keys() {
+    if (botP.w > 0) layout_ui();
+    okeys.clear();
+    if (kb_overlay()) build_keys(ovR, okeys);
+}
+static void activate_field(int fi) {
+    if (fi < 0 || fi >= (int)g_fields.size()) return;
+    if (span_mode || book_mode) set_mode(1);   // typing needs the keyboard: leave wide / book mode
+    field_active = fi;
+    apply_layout();
+    for (size_t i = 0; i < links.size(); i++) if (links[i].field == fi) { focus_link = (int)i; break; }
+    ensure_focus_visible();
+    top_dirty = bot_dirty = true;
+}
+static void deactivate_field() { if (field_active >= 0) { field_active = -1; apply_layout(); } }
+static void addr_type(const string& s) {
+    if (addr_fresh) { addr.clear(); addr_fresh = false; }
+    addr += s; bot_dirty = true;
+}
+static void addr_bksp() {
+    if (addr_fresh) { addr.clear(); addr_fresh = false; }
+    else {
+        while (!addr.empty() && ((unsigned char)addr.back() & 0xC0) == 0x80) addr.pop_back();
+        if (!addr.empty()) addr.pop_back();
+    }
+    bot_dirty = true;
+}
+static void text_type(const string& t) {
+    if (field_active >= 0) { g_fields[field_active].value += t; top_dirty = bot_dirty = true; }
+    else addr_type(t);
+}
+static void text_bksp() {
+    if (field_active >= 0) {
+        string& v = g_fields[field_active].value;
+        while (!v.empty() && ((unsigned char)v.back() & 0xC0) == 0x80) v.pop_back();
+        if (!v.empty()) v.pop_back();
+        top_dirty = bot_dirty = true;
+    } else addr_bksp();
+}
+static string read_file_str(const string& path, size_t cap, bool& ok) {
+    ok = false; string out;
+    FILE* f = fopen(path.c_str(), "rb");
+    if (!f) return out;
+    fseek(f, 0, SEEK_END); long n = ftell(f); fseek(f, 0, SEEK_SET);
+    if (n < 0 || (size_t)n > cap) { fclose(f); return out; }
+    out.resize((size_t)n);
+    if (n && fread(&out[0], 1, (size_t)n, f) != (size_t)n) { fclose(f); out.clear(); return out; }
+    fclose(f); ok = true; return out;
+}
+static string base_name(const string& p) { size_t i = p.find_last_of('/'); return i == string::npos ? p : p.substr(i + 1); }
+static string guess_mime(const string& p) {
+    string e = lower(p.substr(p.find_last_of('.') == string::npos ? p.size() : p.find_last_of('.') + 1));
+    if (e == "jpg" || e == "jpeg") return "image/jpeg"; if (e == "png") return "image/png"; if (e == "gif") return "image/gif";
+    if (e == "txt" || e == "log" || e == "md") return "text/plain"; if (e == "pdf") return "application/pdf";
+    if (e == "html" || e == "htm") return "text/html"; if (e == "json") return "application/json"; if (e == "zip") return "application/zip";
+    if (e == "wav") return "audio/wav"; if (e == "mp3") return "audio/mpeg"; if (e == "csv") return "text/csv";
+    return "application/octet-stream";
+}
+static string crlf(const string& v) { string o; for (char c : v) { if (c == '\n') o += "\r\n"; else o += c; } return o; }
+static void submit_form(int form, int submit_field) {
+    if (form < 0 || form >= (int)g_forms.size()) { say("This field isn't inside a form"); return; }
+    const FormInfo F = g_forms[form];
+    bool has_file = false;
+    for (auto& f : g_fields) if (f.form == form && f.file) has_file = true;
+    bool multipart = F.method == "post" && (has_file || F.enctype.find("multipart") != string::npos);
+    string action = F.action.empty() ? cur_final : resolve_url(g_cont.disp_base, F.action);
+    auto included = [&](size_t i) {
+        const Field& f = g_fields[i];
+        if (f.form != form || f.name.empty()) return false;
+        if (f.submit && (int)i != submit_field) return false;
+        if ((f.type == "checkbox" || f.type == "radio") && !f.checked) return false;
+        return true;
+    };
+    if (multipart) {
+        string bd = "----LiteBrowserForm" + std::to_string((unsigned)rand()) + std::to_string((unsigned)SDL_GetTicks());
+        string body;
+        for (size_t i = 0; i < g_fields.size(); i++) {
+            if (!included(i)) continue;
+            const Field& f = g_fields[i];
+            body += "--" + bd + "\r\nContent-Disposition: form-data; name=\"" + f.name + "\"";
+            if (f.file) {
+                string data;
+                if (!f.filepath.empty()) {
+                    bool ok = false; data = read_file_str(f.filepath, 20u << 20, ok);
+                    if (!ok) { say("Can't read file (max 20 MB): " + base_name(f.filepath)); return; }
+                }
+                body += "; filename=\"" + base_name(f.filepath) + "\"\r\nContent-Type: " + (f.filepath.empty() ? "application/octet-stream" : guess_mime(f.filepath)) + "\r\n\r\n" + data + "\r\n";
+            } else {
+                string v = f.value;
+                if ((f.type == "checkbox" || f.type == "radio") && v.empty()) v = "on";
+                body += "\r\n\r\n" + crlf(v) + "\r\n";
+            }
+        }
+        body += "--" + bd + "--\r\n";
+        deactivate_field();
+        navigate(action, true, Post{body, "multipart/form-data; boundary=" + bd});
+        return;
+    }
+    string q;
+    for (size_t i = 0; i < g_fields.size(); i++) {
+        if (!included(i)) continue;
+        const Field& f = g_fields[i];
+        string v = f.value;
+        if ((f.type == "checkbox" || f.type == "radio") && v.empty()) v = "on";
+        if (!q.empty()) q += '&';
+        q += urlencode(f.name) + "=" + urlencode(crlf(v));
+    }
+    deactivate_field();
+    if (F.method == "post") navigate(action, true, Post{q, ""});
+    else {
+        size_t h = action.find('#'); if (h != string::npos) action.erase(h);
+        size_t qm = action.find('?'); if (qm != string::npos) action.erase(qm);
+        navigate(action + "?" + q);
+    }
+}
+static void toggle_field(int fi) {
+    Field& f = g_fields[fi];
+    if (f.type == "radio") {
+        for (auto& o : g_fields) if (o.type == "radio" && o.form == f.form && o.name == f.name) o.checked = false;
+        f.checked = true;
+    } else f.checked = !f.checked;
+    top_dirty = true;
+}
+
+// --- chooser: a scrollable list used for <select> dropdowns and as the file picker -----------------
+struct Choice { string label; int kind; };   // kind: 0 option/file, 1 directory, 2 parent directory
+static bool chooser_files = false, c_drag = false, c_moved = false;
+static int chooser_field = -1, csel = 0, cscroll = 0, c_y0 = 0, c_x0 = 0, c_ly = 0;
+static vector<Choice> citems;
+static string cdir;
+static int c_rh() { return std::max(30, (int)(50 * U)); }
+static int c_cancel_w() { return (int)(130 * U); }
+static Rect chooser_rect() { return touch_mode ? topP : Rect{kbR.x, kbR.y, kbR.w, kbR.h}; }
+static void chooser_clamp() { Rect R = chooser_rect(); int vh = R.h - c_rh(); int mx = std::max(0, (int)citems.size() * c_rh() - vh); cscroll = std::max(0, std::min(mx, cscroll)); }
+static void chooser_show_sel() {
+    Rect R = chooser_rect(); int vh = R.h - c_rh(), top = csel * c_rh();
+    if (top < cscroll) cscroll = top; else if (top + c_rh() > cscroll + vh) cscroll = top + c_rh() - vh;
+    chooser_clamp();
+}
+static void close_chooser() { chooser_on = false; c_drag = false; top_dirty = bot_dirty = true; }
+static void list_dir(const string& dir) {
+    citems.clear(); cdir = dir; csel = 0; cscroll = 0;
+    if (dir != "/") citems.push_back({"..", 2});
+    vector<std::pair<string, bool>> ents;
+    if (DIR* d = opendir(dir.c_str())) {
+        while (struct dirent* e = readdir(d)) {
+            string n = e->d_name;
+            if (n.empty() || n[0] == '.') continue;
+            struct stat st; string full = dir + (dir.back() == '/' ? "" : "/") + n;
+            if (stat(full.c_str(), &st) != 0) continue;
+            ents.push_back({n, S_ISDIR(st.st_mode)});
+            if (ents.size() > 3000) break;
+        }
+        closedir(d);
+    }
+    std::sort(ents.begin(), ents.end(), [](const std::pair<string, bool>& a, const std::pair<string, bool>& b) { if (a.second != b.second) return a.second > b.second; return lower(a.first) < lower(b.first); });
+    for (auto& e : ents) citems.push_back({e.second ? e.first + "/" : e.first, e.second ? 1 : 0});
+}
+static void chooser_open_common() {
+    if (span_mode || book_mode) set_mode(1);
+    deactivate_field();
+    chooser_on = true; c_drag = false;
+    apply_layout();
+    chooser_show_sel();
+    top_dirty = bot_dirty = true;
+}
+static void open_chooser_select(int fi) {
+    const Field& f = g_fields[fi];
+    chooser_files = false; chooser_field = fi; citems.clear();
+    for (auto& o : f.opts) citems.push_back({o.second.empty() ? "(blank)" : o.second, 0});
+    csel = f.sel; cscroll = 0;
+    chooser_open_common();
+}
+static void open_chooser_file(int fi) {
+    const Field& f = g_fields[fi];
+    chooser_files = true; chooser_field = fi;
+    string start = getenv("BR_UPLOAD_DIR") ? getenv("BR_UPLOAD_DIR") : g_dir;
+    if (!f.filepath.empty()) { size_t i = f.filepath.find_last_of('/'); if (i != string::npos && i > 0) start = f.filepath.substr(0, i); }
+    list_dir(start);
+    chooser_open_common();
+}
+static void chooser_pick(int i) {
+    if (!chooser_on || i < 0 || i >= (int)citems.size() || chooser_field < 0 || chooser_field >= (int)g_fields.size()) return;
+    Field& f = g_fields[chooser_field];
+    if (!chooser_files) { f.sel = i; f.value = f.opts[i].first; close_chooser(); return; }
+    const Choice c = citems[i];
+    if (c.kind == 2) {
+        string p = cdir; while (p.size() > 1 && p.back() == '/') p.pop_back();
+        size_t sl = p.find_last_of('/');
+        list_dir(sl == string::npos || sl == 0 ? "/" : p.substr(0, sl));
+    } else if (c.kind == 1) {
+        string nm = c.label; nm.pop_back();
+        list_dir(cdir + (cdir.back() == '/' ? "" : "/") + nm);
+    } else {
+        f.filepath = cdir + (cdir.back() == '/' ? "" : "/") + c.label;
+        f.value = c.label;
+        close_chooser();
+        return;
+    }
+    top_dirty = bot_dirty = true;
+}
+static void press_key(const Key& k) {
+    switch (k.kind) {
+        case K_CHAR: case K_SPACE: case K_TEXT:
+            text_type(k.out);
+            if (shift_on && k.kind == K_CHAR) { shift_on = false; relayout_keys(); }
+            break;
+        case K_SHIFT: shift_on = !shift_on; relayout_keys(); break;
+        case K_SYM: sym_mode = !sym_mode; relayout_keys(); break;
+        case K_BKSP: text_bksp(); break;
+        case K_ENTER: text_type("\n"); break;
+        case K_CLEAR: if (field_active >= 0) g_fields[field_active].value.clear(); else { addr.clear(); addr_fresh = false; } break;
+        case K_HIDE: deactivate_field(); break;
+        case K_GO:
+            if (field_active >= 0) submit_form(g_fields[field_active].form, -1);
+            else { string u = normalize_input(addr); if (!u.empty()) navigate(u); }
+            break;
+    }
+    bot_dirty = top_dirty = true;
+}
+static void press_button(int id) {
+    if (chooser_on) close_chooser();
+    switch (id) {
+        case B_BACK: go_back(); break; case B_FWD: go_fwd(); break; case B_RELOAD: reload(); break;
+        case B_HOME: navigate("about:home"); break; case B_MARK: toggle_bookmark(); break;
+        case B_ZM: zoom(-1); break; case B_ZP: zoom(1); break; case B_QUIT: run = false; break;
+        case B_SWAP: set_mode(1); break;
+        case B_WIDE: set_mode(span_mode ? 1 : 2); break;
+        case B_KEYS: set_mode(0); break;
+        case B_BOOK: set_mode(3); break;
+        case B_BSWAP: g_book_swap = !g_book_swap; top_dirty = true; say("Pages swapped between the screens"); break;
+        case B_FLIP: g_set.book_cw = !g_set.book_cw; save_settings(); top_dirty = true; break;
+    }
+    bot_dirty = true;
+}
+
+// --- drawing --------------------------------------------------------------------------------
+static const uint32_t C_BG = 0x16181d, C_KEY = 0x343a46, C_KEYSP = 0x232f45, C_PRESS = 0x5b8def, C_GO = 0x2e8b57, C_TXT = 0xf0f0f0;
+static int g_press_key = -1, g_press_btn = -1;
+
+static void draw_label_center(const Rect& r, const string& s, int px, uint32_t c, bool bold = false) {
+    Font* f = ui_font(px, bold);
+    int w = (int)text_w(f, s.c_str());
+    draw_str(f, s.c_str(), r.x + (r.w - w) / 2, r.y + (r.h + f->xh) / 2, c);
+}
+static void draw_keys(const vector<KeyRect>& ks) {
+    for (size_t i = 0; i < ks.size(); i++) {
+        auto& k = ks[i];
+        uint32_t c = k.k.kind == K_CHAR || k.k.kind == K_SPACE || k.k.kind == K_TEXT ? C_KEY : C_KEYSP;
+        if (k.k.kind == K_GO) c = C_GO;
+        if (k.k.kind == K_SHIFT && shift_on) c = 0x7a5c1e;
+        if ((int)i == g_press_key) c = C_PRESS;
+        fill_rect(k.r, c);
+        bool special = k.k.kind != K_CHAR;
+        draw_label_center(k.r, k.k.label, (int)((special ? 24 : 34) * U), C_TXT, k.k.kind == K_GO);
+    }
+}
+static vector<string> wrap_lines(const Font* f, const string& text, int width) {
+    vector<string> out; size_t pos = 0;
+    for (;;) {
+        size_t nl = text.find('\n', pos);
+        string para = text.substr(pos, nl == string::npos ? string::npos : nl - pos), line;
+        size_t p = 0;
+        for (;;) {
+            size_t sp = para.find(' ', p);
+            string word = para.substr(p, sp == string::npos ? string::npos : sp - p + 1);
+            if (line.empty() || text_w(f, (line + word).c_str()) <= width) line += word;
+            else { out.push_back(line); line = word; }
+            while (line.size() > 1 && text_w(f, line.c_str()) > width) {   // a single word wider than the box: break it
+                size_t cut = line.size();
+                while (cut > 1 && text_w(f, line.substr(0, cut).c_str()) > width) { cut--; while (cut > 1 && ((unsigned char)line[cut] & 0xC0) == 0x80) cut--; }
+                out.push_back(line.substr(0, cut)); line = line.substr(cut);
+            }
+            if (sp == string::npos) break;
+            p = sp + 1;
+        }
+        out.push_back(line);
+        if (nl == string::npos) break;
+        pos = nl + 1;
+    }
+    return out;
+}
+static void draw_chooser(const Rect& R) {
+    int rh = c_rh();
+    FB.clip = R;
+    fill_rect(R, C_BG);
+    fill_rect({R.x, R.y, R.w, rh}, 0x0d0f13);
+    Font* hf = ui_font((int)(24 * U), true);
+    Rect cb = {R.x + R.w - c_cancel_w() - 6, R.y + 5, c_cancel_w(), rh - 10};
+    FB.clip = isect(R, {R.x, R.y, R.w - c_cancel_w() - 12, rh});
+    string title = chooser_files ? "Choose a file:  " + cdir : "Choose an option";
+    int tw = (int)text_w(hf, title.c_str()), tx = R.x + 12;
+    if (tw > R.w - c_cancel_w() - 40) tx = R.x + R.w - c_cancel_w() - 24 - tw;   // keep the end of long paths visible
+    draw_str(hf, title.c_str(), tx, R.y + (rh + hf->xh) / 2, C_TXT);
+    FB.clip = R;
+    fill_rect(cb, 0x6b2b2b);
+    draw_label_center(cb, "Cancel", (int)(22 * U), C_TXT);
+    FB.clip = isect(R, {R.x, R.y + rh, R.w, R.h - rh});
+    Font* lf = ui_font((int)(26 * U));
+    for (int i = 0; i < (int)citems.size(); i++) {
+        int y = R.y + rh + i * rh - cscroll;
+        if (y + rh < R.y + rh || y > R.y + R.h) continue;
+        fill_rect({R.x, y, R.w, rh - 1}, i == csel ? 0x2a3d63 : (i % 2 ? 0x1c1f26 : 0x16181d));
+        draw_str(lf, citems[i].label.c_str(), R.x + 16, y + (rh + lf->xh) / 2, citems[i].kind ? 0x8ec5ff : C_TXT);
+    }
+    FB.clip = R;
+}
+static void draw_field_overlay(const Rect& R, int oy, int li) {
+    const Link& L = links[li];
+    int fi = L.field;
+    if (fi < 0 || fi >= (int)g_fields.size()) return;
+    const Field& f = g_fields[fi];
+    const Rect& r = L.r;
+    Rect d = {R.x + r.x - scroll_x, R.y + r.y - scroll_y - oy, r.w, r.h};
+    if (isect(d, R).h <= 0) return;
+    bool active = fi == field_active;
+    Font* ff = ui_font(std::max(10, font_px));
+    FB.clip = R;
+    if (f.toggle) {
+        if (f.type == "radio") {
+            int rad = std::max(3, std::min(d.w, d.h) / 2 - 1), cx = d.x + d.w / 2, cy = d.y + d.h / 2;
+            fill_circle(cx, cy, rad, 0xffffff); fill_circle(cx, cy, rad, 0x767676, true);
+            if (f.checked) fill_circle(cx, cy, std::max(2, rad - 3), 0x2f6fe0);
+        } else if (f.checked) {
+            fill_rect({d.x + 3, d.y + 3, d.w - 6, d.h - 6}, 0x2f6fe0);
+        }
+        return;
+    }
+    if (f.submit) return;
+    if (active) { uint32_t bc = 0x2f6fe0; fill_rect({d.x - 1, d.y - 1, d.w + 2, 2}, bc); fill_rect({d.x - 1, d.y + d.h - 1, d.w + 2, 2}, bc); fill_rect({d.x - 1, d.y - 1, 2, d.h + 2}, bc); fill_rect({d.x + d.w - 1, d.y - 1, 2, d.h + 2}, bc); }
+    if (f.select || f.file) {
+        string txt = f.select ? (f.sel < (int)f.opts.size() ? f.opts[f.sel].second : "") : (f.filepath.empty() ? "Choose file..." : base_name(f.filepath));
+        Rect in = {d.x + 6, d.y + 2, d.w - (f.select ? 30 : 12), d.h - 4};
+        FB.clip = isect(R, in);
+        draw_str(ff, txt.c_str(), in.x, d.y + (d.h + ff->xh) / 2, (f.file && f.filepath.empty()) ? 0x666666 : 0x111111);
+        FB.clip = R;
+        if (f.select) { int ax = d.x + d.w - 14, ay = d.y + d.h / 2 - 3; for (int k = 0; k < 6; k++) fill_rect({ax - 5 + k, ay + k, 11 - 2 * k, 1}, 0x444444); }
+        return;
+    }
+    string shown = f.value;
+    if (f.type == "password") { size_t n = 0; for (unsigned char c : f.value) if ((c & 0xC0) != 0x80) n++; shown.assign(n, '*'); }
+    Rect in = {d.x + 6, d.y + 3, d.w - 12, d.h - 6};
+    FB.clip = isect(R, in);
+    if (f.area) {
+        int lh = ff->ascent + ff->descent + 2, vis = std::max(1, in.h / lh);
+        auto lines = wrap_lines(ff, shown.empty() ? f.placeholder : shown, in.w - 4);
+        int start = (active && !shown.empty()) ? std::max(0, (int)lines.size() - vis) : 0;
+        for (int i = 0; i < vis && start + i < (int)lines.size(); i++)
+            draw_str(ff, lines[start + i].c_str(), in.x, in.y + i * lh + ff->ascent, shown.empty() ? 0x8a8a8a : 0x111111);
+        if (active) {
+            auto cl = shown.empty() ? vector<string>{""} : lines;
+            int ci = std::min(vis - 1, (int)cl.size() - 1 - (shown.empty() ? 0 : start));
+            fill_rect({in.x + (int)text_w(ff, cl.back().c_str()) + 1, in.y + std::max(0, ci) * lh, 2, lh}, 0x111111);
+        }
+    } else {
+        const string& txt = shown.empty() ? f.placeholder : shown;
+        int tw = (int)text_w(ff, txt.c_str()), tx = in.x;
+        if (tw > in.w - 4) tx = in.x + in.w - 4 - tw;
+        draw_str(ff, txt.c_str(), tx, d.y + (d.h + ff->xh) / 2, shown.empty() ? 0x8a8a8a : 0x111111);
+        if (active) fill_rect({shown.empty() ? in.x : tx + tw + 1, d.y + 4, 2, d.h - 8}, 0x111111);
+    }
+    FB.clip = R;
+}
+static string field_label() {
+    if (field_active < 0 || field_active >= (int)g_fields.size()) return "";
+    const Field& f = g_fields[field_active];
+    return !f.placeholder.empty() ? f.placeholder : !f.name.empty() ? f.name : "text field";
+}
+static void draw_bottom() {
+    FB.clip = botP;
+    fill_rect(botP, C_BG);
+    // address bar
+    fill_rect(addrR, 0x0d0f13);
+    Rect inner = {addrR.x + 2, addrR.y + 2, addrR.w - 4, addrR.h - 4};
+    fill_rect(inner, 0x262b35);
+    Font* af = ui_font((int)(30 * U));
+    FB.clip = isect(botP, {inner.x + 6, inner.y, inner.w - 12, inner.h});
+    int tw = (int)text_w(af, addr.c_str());
+    int tx = inner.x + 10;
+    if (tw > inner.w - 28) tx = inner.x + inner.w - 18 - tw;
+    if (addr_fresh && !addr.empty()) fill_rect({tx - 2, inner.y + 6, tw + 4, inner.h - 12}, 0x3a5fa8);
+    if (addr.empty() && addr_fresh) draw_str(af, "type a web address or search...", tx, inner.y + (inner.h + af->xh) / 2, 0x7d8594);
+    draw_str(af, addr.c_str(), tx, inner.y + (inner.h + af->xh) / 2, field_active >= 0 ? 0x7d8594 : C_TXT);
+    if (!addr_fresh && field_active < 0) fill_rect({tx + tw + 2, inner.y + 8, 2, inner.h - 16}, C_TXT);
+    FB.clip = botP;
+    // buttons
+    for (auto& b : btns) {
+        fill_rect(b.r, b.id == g_press_btn ? C_PRESS : (b.id == B_QUIT ? 0x6b2b2b : C_KEYSP));
+        draw_label_center(b.r, b.label, (int)(22 * U), C_TXT);
+    }
+    // status row
+    string st = (SDL_GetTicks() < msg_until && !msg.empty()) ? msg : (loading ? get_status() : cur_title + (cur_info.empty() ? "" : "   [" + cur_info + "]"));
+    if (field_active >= 0 && !loading && !(SDL_GetTicks() < msg_until && !msg.empty())) st = "Typing in: " + field_label();
+    Font* sf = ui_font((int)(20 * U));
+    FB.clip = isect(botP, statusR);
+    draw_str(sf, st.c_str(), statusR.x + 4, statusR.y + (statusR.h + sf->xh) / 2, loading ? 0xf5c542 : 0x9aa4b5);
+    FB.clip = botP;
+    // keyboard
+    if (!touch_mode) { if (chooser_on) draw_chooser(chooser_rect()); else draw_keys(keys); }
+    else {   // in touch-browse mode the keyboard is not touchable on this screen
+        fill_rect(kbR, 0x0f1115);
+        Rect a = {kbR.x, kbR.y + kbR.h / 2 - (int)(40 * U), kbR.w, (int)(40 * U)}, b = {kbR.x, kbR.y + kbR.h / 2, kbR.w, (int)(40 * U)};
+        if (field_active >= 0) {
+            draw_label_center(a, "Typing: the keyboard is on the touchscreen", (int)(26 * U), C_TXT, true);
+            draw_label_center(b, "Tap Go to submit, Hide to close it", (int)(24 * U), 0xc8d0dc);
+        } else {
+            draw_label_center(a, "Touch-browse mode: the page is on the touchscreen", (int)(26 * U), C_TXT, true);
+            draw_label_center(b, "Tap a text box to type, or Keys (Select+X) for the address bar", (int)(24 * U), 0xc8d0dc);
+        }
+    }
+}
+static void draw_doc_piece(const Rect& R, int oy, uint32_t bg) {   // one rectangle of the page (used for book pages)
+    FB.clip = R;
+    fill_rect(R, bg);
+    if (!doc) return;
+    litehtml::position clip(R.x, R.y, R.w, R.h);
+    g_cont.clips.clear();
+    doc->draw(0, R.x - scroll_x, R.y - scroll_y - oy, &clip);
+    FB.clip = R;
+    if (focus_link >= 0 && focus_link < (int)links.size()) {
+        const Rect& r = links[focus_link].r;
+        Rect d = {R.x + r.x - scroll_x - 3, R.y + r.y - scroll_y - oy - 2, r.w + 6, r.h + 4};
+        fill_rect(d, 0xff8c00, 50);
+        fill_rect({d.x, d.y, d.w, 2}, 0xff8c00); fill_rect({d.x, d.y + d.h - 2, d.w, 2}, 0xff8c00);
+        fill_rect({d.x, d.y, 2, d.h}, 0xff8c00); fill_rect({d.x + d.w - 2, d.y, 2, d.h}, 0xff8c00);
+    }
+    for (size_t li = 0; li < links.size(); li++) draw_field_overlay(R, oy, (int)li);
+}
+static int ktouch() { return (g_set.book_cw ? 0 : 1) ^ (g_book_swap ? 1 : 0); }   // which of the two pages is on the touchscreen
+static bool book_map(int x, int y, int& vx, int& vy, int& page) {   // screen point -> point on a rotated page
+    auto g = bgeo(); Rect P;
+    if (physTouch.has(x, y)) { P = physTouch; page = ktouch(); }
+    else if (physOther.has(x, y)) { P = physOther; page = 1 - ktouch(); }
+    else return false;
+    int lx = x - P.x, ly = y - P.y;
+    if (!g_set.book_cw) { vx = ly; vy = (g.PHv - 1) - lx; } else { vx = (g.PWv - 1) - ly; vy = lx; }
+    return true;
+}
+static void virt_to_dev(int page, int vx, int vy, int& x, int& y) {
+    auto g = bgeo(); const Rect& P = page == ktouch() ? physTouch : physOther; int lx, ly;
+    if (!g_set.book_cw) { ly = vx; lx = (g.PHv - 1) - vy; } else { ly = (g.PWv - 1) - vx; lx = vy; }
+    x = P.x + lx; y = P.y + ly;
+}
+static vector<uint32_t> g_bookbuf;
+static void draw_book() {
+    auto g = bgeo();
+    bool cw = g_set.book_cw;
+    int ys[2], ye[2];
+    ys[0] = scroll_y; ye[0] = book_break(ys[0]); ys[1] = ye[0]; ye[1] = book_break(ys[1]);
+    vector<uint32_t> real; real.swap(FB.px);
+    int rw = FB.w, rh = FB.h;
+    g_bookbuf.assign((size_t)g.PWv * g.PHv, 0xFF000000u);
+    FB.px.swap(g_bookbuf); FB.w = g.PWv; FB.h = g.PHv;       // draw on a portrait canvas, then rotate it onto a screen
+    const uint32_t paper = 0xf4ecd8;
+    for (int k = 0; k < 2; k++) {
+        Rect full = {0, 0, g.PWv, g.PHv};
+        FB.clip = full; fill_rect(full, paper);
+        if (doc && ye[k] > ys[k]) draw_doc_piece(Rect{g.M, g.M, g.textW, ye[k] - ys[k]}, ys[k] - scroll_y, paper);
+        FB.clip = full;
+        bool on_left = (k == ktouch()) ? cw : !cw;   // which physical side this page is on
+        for (int i = 0; i < 18; i++) fill_rect({on_left ? g.PWv - 1 - i : i, 0, 1, g.PHv}, 0x000000, (18 - i) * 2);   // shading at the spine
+        Rect B = {0, g.PHv - g.bar, g.PWv, g.bar};
+        if (k == ktouch()) {
+            fill_rect(B, C_BG);
+            for (auto& b : bbtns) {
+                fill_rect(b.r, b.id == g_press_btn ? C_PRESS : (b.id == B_KEYS ? C_GO : C_KEYSP));
+                draw_label_center(b.r, b.label, (int)(20 * U), C_TXT);
+            }
+        } else {
+            fill_rect(B, 0xe6dcc0);
+            Font* f = ui_font((int)(20 * U));
+            string pct = std::to_string(page_h > 0 ? (int)((int64_t)ys[k] * 100 / page_h) : 0) + "%";
+            int pw = (int)text_w(f, pct.c_str());
+            FB.clip = Rect{g.M, B.y, g.PWv - 2 * g.M - pw - 16, B.h};
+            draw_str(f, cur_title.c_str(), g.M, B.y + (B.h + f->xh) / 2, 0x5a4d36);
+            FB.clip = full;
+            draw_str(f, pct.c_str(), g.PWv - g.M - pw, B.y + (B.h + f->xh) / 2, 0x5a4d36);
+        }
+        const Rect& P = (k == ktouch()) ? physTouch : physOther;   // rotate-blit this page onto its screen
+        for (int dy = 0; dy < P.h; dy++) {
+            uint32_t* dst = &real[(size_t)(P.y + dy) * rw + P.x];
+            for (int dx = 0; dx < P.w; dx++) {
+                int vx, vy;
+                if (!cw) { vx = dy; vy = (g.PHv - 1) - dx; } else { vx = (g.PWv - 1) - dy; vy = dx; }
+                dst[dx] = FB.px[(size_t)vy * g.PWv + vx];
+            }
+        }
+    }
+    FB.px.swap(g_bookbuf);       // keep the canvas allocation for next time
+    FB.px.swap(real);            // and put the real framebuffer back
+    FB.w = rw; FB.h = rh; FB.clip = {0, 0, rw, rh};
+}
+static void draw_top() {
+    if (book_mode) { draw_book(); return; }
+    vector<std::pair<Rect, int>> pieces;   // (screen rect, virtual y offset of that rect)
+    if (span_mode) {
+        pieces.push_back({physOther, 0});
+        pieces.push_back({Rect{physTouch.x, physTouch.y, physTouch.w, physTouch.h - barR.h}, physOther.h});
+    } else pieces.push_back({topP, 0});
+    for (auto& pc : pieces) {
+        const Rect R = pc.first; const int oy = pc.second;
+        FB.clip = R;
+        fill_rect(R, 0xFFFFFF);
+        if (doc) {
+            litehtml::position clip(R.x, R.y, R.w, R.h);
+            g_cont.clips.clear();
+            doc->draw(0, R.x - scroll_x, R.y - scroll_y - oy, &clip);
+            FB.clip = R;
+            if (focus_link >= 0 && focus_link < (int)links.size()) {
+                const Rect& r = links[focus_link].r;
+                Rect d = {R.x + r.x - scroll_x - 3, R.y + r.y - scroll_y - oy - 2, r.w + 6, r.h + 4};
+                fill_rect(d, 0xff8c00, 50);
+                fill_rect({d.x, d.y, d.w, 2}, 0xff8c00); fill_rect({d.x, d.y + d.h - 2, d.w, 2}, 0xff8c00);
+                fill_rect({d.x, d.y, 2, d.h}, 0xff8c00); fill_rect({d.x + d.w - 2, d.y, 2, d.h}, 0xff8c00);
+            }
+            for (size_t li = 0; li < links.size(); li++) draw_field_overlay(R, oy, (int)li);
+            if (page_h > topP.h) {   // scroll indicator, in virtual coordinates
+                int bh = std::max(20, (int)((int64_t)topP.h * topP.h / page_h));
+                int by = (int)((int64_t)(topP.h - bh) * scroll_y / std::max(1, page_h - topP.h));
+                fill_rect({R.x + R.w - 6, R.y + by - oy, 5, bh}, 0x000000, 90);
+            }
+        } else if (oy == 0) {
+            Font* f = ui_font(28);
+            draw_str(f, loading ? "Loading..." : "No page", R.x + 30, R.y + 60, 0x555555);
+        }
+    }
+    if (chooser_on && touch_mode) draw_chooser(topP);
+    if (kb_overlay()) { FB.clip = ovR; fill_rect(ovR, C_BG); draw_keys(okeys); }
+    if (touch_mode) {
+        FB.clip = barR;
+        fill_rect(barR, C_BG);
+        for (auto& b : tbtns) {
+            fill_rect(b.r, b.id == g_press_btn ? C_PRESS : (b.id == B_KEYS ? C_GO : C_KEYSP));
+            draw_label_center(b.r, b.label, (int)(24 * U), C_TXT);
+        }
+    }
+}
+static void present() {
+    auto upd = [](const Rect& a) { SDL_Rect r{a.x, a.y, a.w, a.h}; SDL_UpdateTexture(tex, &r, &FB.px[(size_t)r.y * FB.w + r.x], FB.w * 4); };
+    if (top_dirty) { draw_top(); top_dirty = false; upd(pageArea); if (span_mode || book_mode) upd(physTouch); }
+    if (bot_dirty && botP.w <= 0) bot_dirty = false;
+    if (bot_dirty) { draw_bottom(); bot_dirty = false; SDL_Rect r{botP.x, botP.y, botP.w, botP.h}; SDL_UpdateTexture(tex, &r, &FB.px[(size_t)r.y * FB.w + r.x], FB.w * 4); }
+    SDL_RenderClear(ren);
+    SDL_RenderCopy(ren, tex, nullptr, nullptr);
+    SDL_RenderPresent(ren);
+}
+
+// --- input ----------------------------------------------------------------------------------
+static Uint32 bksp_next = 0; static bool bksp_held = false;
+// touch-browse gestures: drag scrolls (with a flick), a tap on a link opens it
+static bool g_drag = false, g_dragging = false;
+static int g_x0 = 0, g_y0 = 0, g_lx = 0, g_ly = 0;
+static Uint32 g_lt = 0;
+static float g_vx = 0, g_vy = 0, fling_vx = 0, fling_vy = 0;
+
+// screen point -> page-viewport point (handles the page being split over both screens in span mode)
+static bool page_point(int x, int y, int& px, int& py) {
+    if (!span_mode) { if (!topP.has(x, y)) return false; px = x - topP.x; py = y - topP.y; return true; }
+    Rect low{physTouch.x, physTouch.y, physTouch.w, physTouch.h - barR.h};
+    if (low.has(x, y)) { px = x - low.x; py = y - low.y + physOther.h; return true; }
+    if (physOther.has(x, y)) { px = x - physOther.x; py = y - physOther.y; return true; }
+    return false;
+}
+static bool page_to_screen(int vx, int vy, int& x, int& y) {   // inverse, for the test hooks
+    if (!span_mode) { x = topP.x + vx; y = topP.y + vy; return true; }
+    if (vy >= physOther.h) { x = physTouch.x + vx; y = physTouch.y + vy - physOther.h; return true; }
+    x = physOther.x + vx; y = physOther.y + vy; return true;
+}
+static void tap_page(int x, int y) {
+    int px = 0, py = 0;
+    if (!page_point(x, y, px, py)) return;
+    int dx = px + scroll_x, dy = py + scroll_y, pad = std::max(6, (int)(10 * U));
+    for (int i = (int)links.size() - 1; i >= 0; i--) {
+        const Rect& r = links[i].r;
+        if (dx >= r.x - pad && dx < r.x + r.w + pad && dy >= r.y - pad && dy < r.y + r.h + pad) {
+            focus_link = i; top_dirty = true;
+            open_focus();
+            return;
+        }
+    }
+}
+static bool b_drag = false, b_moved = false;
+static int b_axis = 0;           // 0 undecided, 1 vertical (scroll), 2 horizontal (turn page)
+static Uint32 b_lt = 0;
+static float b_vel = 0;
+static int b_vx0 = 0, b_vy0 = 0, b_vxl = 0, b_vyl = 0, b_page = 0;
+static void book_tap(int vx, int vy, int page) {
+    auto g = bgeo();
+    int e0 = book_break(scroll_y);
+    int ys = page == 0 ? scroll_y : e0, ye = page == 0 ? e0 : book_break(e0);
+    if (vx < g.M - 8 || vx >= g.PWv - g.M + 8 || vy < g.M - 8 || vy >= g.M + (ye - ys) + 8) return;
+    int dx = vx - g.M, dy = vy - g.M + ys, pad = std::max(6, (int)(10 * U));
+    for (int i = (int)links.size() - 1; i >= 0; i--) {
+        const Rect& r = links[i].r;
+        if (dx >= r.x - pad && dx < r.x + r.w + pad && dy >= r.y - pad && dy < r.y + r.h + pad) { focus_link = i; top_dirty = true; open_focus(); return; }
+    }
+}
+static std::map<long long, std::pair<float, float>> g_fingers;
+static bool g_pinch = false;
+static float g_pinch_d0 = 0;
+static void pointer_down(int x, int y) {
+    g_press_key = g_press_btn = -1;
+    if (book_mode) {
+        int vx, vy, pg; auto g = bgeo();
+        if (!book_map(x, y, vx, vy, pg)) return;
+        if (pg == ktouch() && vy >= g.PHv - g.bar) {
+            for (auto& b : bbtns) if (b.r.has(vx, vy)) { g_press_btn = b.id; top_dirty = true; press_button(b.id); return; }
+            return;
+        }
+        b_drag = true; b_moved = false; b_axis = 0; b_vel = 0; b_lt = SDL_GetTicks(); fling_vx = fling_vy = 0;
+        b_vx0 = b_vxl = vx; b_vy0 = b_vyl = vy; b_page = pg;
+        return;
+    }
+    if (touch_mode) {
+        fling_vx = fling_vy = 0;
+        if (kb_overlay())
+            for (size_t i = 0; i < okeys.size(); i++)
+                if (okeys[i].r.has(x, y)) {
+                    g_press_key = (int)i;
+                    Key k = okeys[i].k;
+                    if (k.kind == K_BKSP) { bksp_held = true; bksp_next = SDL_GetTicks() + 450; }
+                    press_key(k);
+                    top_dirty = true;
+                    return;
+                }
+        for (auto& b : tbtns) if (b.r.has(x, y)) { g_press_btn = b.id; top_dirty = true; press_button(b.id); return; }
+        if (chooser_on) {
+            if (chooser_rect().has(x, y)) { c_drag = true; c_moved = false; c_x0 = x; c_y0 = c_ly = y; }
+            return;
+        }
+        { int px, py; if (page_point(x, y, px, py)) { g_drag = true; g_dragging = false; g_x0 = g_lx = x; g_y0 = g_ly = y; g_lt = SDL_GetTicks(); g_vx = g_vy = 0; } }
+        return;
+    }
+    if (chooser_on) {
+        if (chooser_rect().has(x, y)) { c_drag = true; c_moved = false; c_x0 = x; c_y0 = c_ly = y; return; }
+    }
+    if (addrR.has(x, y)) { deactivate_field(); addr_fresh = true; bot_dirty = true; return; }
+    for (auto& b : btns) if (b.r.has(x, y)) { g_press_btn = b.id; press_button(b.id); bot_dirty = true; return; }
+    for (size_t i = 0; i < keys.size(); i++)
+        if (keys[i].r.has(x, y)) {
+            g_press_key = (int)i;
+            Key k = keys[i].k;   // copy: press_key may rebuild the layout
+            if (k.kind == K_BKSP) { bksp_held = true; bksp_next = SDL_GetTicks() + 450; }
+            press_key(k);
+            bot_dirty = true;
+            return;
+        }
+}
+static void pointer_move(int x, int y) {
+    if (book_mode) {
+        int vx, vy, pg;
+        if (!b_drag || !book_map(x, y, vx, vy, pg)) return;
+        if (!b_moved && std::abs(vx - b_vx0) + std::abs(vy - b_vy0) > std::max(8, (int)(14 * U))) {
+            b_moved = true;
+            b_axis = std::abs(vy - b_vy0) > std::abs(vx - b_vx0) ? 1 : 2;   // lock to the first direction the finger takes
+        }
+        if (b_moved && b_axis == 1) {   // vertical drag: scroll the text, the page follows the finger
+            Uint32 now = SDL_GetTicks();
+            float dt = std::max(1, (int)(now - b_lt)) / 1000.0f;
+            int dy = vy - b_vyl;
+            scroll_y -= dy; clamp_scroll(); g_bstack.clear(); top_dirty = true;
+            b_vel = 0.6f * b_vel + 0.4f * (-dy / dt);
+            b_lt = now;
+        }
+        b_vxl = vx; b_vyl = vy;
+        return;
+    }
+    if (c_drag) {
+        if (!c_moved && std::abs(y - c_y0) > std::max(8, (int)(14 * U))) c_moved = true;
+        if (c_moved) { cscroll -= y - c_ly; c_ly = y; chooser_clamp(); top_dirty = bot_dirty = true; }
+        return;
+    }
+    if (!g_drag) return;
+    int slop = std::max(8, (int)(14 * U));
+    if (!g_dragging && std::abs(x - g_x0) + std::abs(y - g_y0) > slop) g_dragging = true;
+    if (!g_dragging) return;
+    Uint32 now = SDL_GetTicks();
+    float dt = std::max(1, (int)(now - g_lt)) / 1000.0f;
+    int dx = x - g_lx, dy = y - g_ly;
+    scroll_y -= dy; scroll_x -= dx; clamp_scroll(); top_dirty = true;
+    g_vy = 0.6f * g_vy + 0.4f * (-dy / dt);
+    g_vx = 0.6f * g_vx + 0.4f * (-dx / dt);
+    g_lx = x; g_ly = y; g_lt = now;
+}
+static void pointer_up() {
+    if (book_mode) {
+        if (b_drag) {
+            b_drag = false;
+            int dvx = b_vxl - b_vx0, dvy = b_vyl - b_vy0;
+            if (!b_moved) book_tap(b_vx0, b_vy0, b_page);
+            else if (b_axis == 2 && std::abs(dvx) >= std::max(40, (int)(60 * U)) && std::abs(dvx) > std::abs(dvy)) { if (dvx < 0) book_next(); else book_prev(); }
+            else if (b_axis == 1) {
+                if (SDL_GetTicks() - b_lt < 90) fling_vy = std::max(-4000.f, std::min(4000.f, b_vel));   // flick: keep scrolling
+                book_need_snap = true;
+            }
+        }
+        g_press_key = g_press_btn = -1; top_dirty = true;
+        return;
+    }
+    if (c_drag) {
+        c_drag = false;
+        if (!c_moved) {
+            Rect R = chooser_rect();
+            if (c_y0 < R.y + c_rh()) { if (c_x0 > R.x + R.w - c_cancel_w() - 12) close_chooser(); }
+            else chooser_pick((c_y0 - (R.y + c_rh()) + cscroll) / c_rh());
+        }
+        g_press_key = g_press_btn = -1; top_dirty = bot_dirty = true;
+        return;
+    }
+    if (g_drag) {
+        if (!g_dragging) tap_page(g_x0, g_y0);
+        else if (SDL_GetTicks() - g_lt < 90) { fling_vy = std::max(-4000.f, std::min(4000.f, g_vy)); fling_vx = std::max(-4000.f, std::min(4000.f, g_vx)); }
+        g_drag = g_dragging = false;
+    }
+    g_press_key = g_press_btn = -1; bksp_held = false; bot_dirty = true;
+    if (touch_mode) top_dirty = true;
+}
+
+static int to_px_x(float v) { return (int)(v * outW / std::max(1, winW)); }
+static int to_px_y(float v) { return (int)(v * outH / std::max(1, winH)); }
+
+static SDL_GameController* pads[8];
+static bool btn_select = false;
+static int axis_y = 0, axis_x = 0;
+static bool dpad_up = false, dpad_down = false;
+static bool swap_ab = false;
+static void chooser_pad(int b) {
+    if (swap_ab) { if (b == SDL_CONTROLLER_BUTTON_A) b = SDL_CONTROLLER_BUTTON_B; else if (b == SDL_CONTROLLER_BUTTON_B) b = SDL_CONTROLLER_BUTTON_A; }
+    if (b == SDL_CONTROLLER_BUTTON_DPAD_UP) csel = std::max(0, csel - 1);
+    else if (b == SDL_CONTROLLER_BUTTON_DPAD_DOWN) csel = std::min((int)citems.size() - 1, csel + 1);
+    else if (b == SDL_CONTROLLER_BUTTON_A) { chooser_pick(csel); return; }
+    else if (b == SDL_CONTROLLER_BUTTON_B) { close_chooser(); return; }
+    chooser_show_sel(); top_dirty = bot_dirty = true;
+}
+static void pad_button(SDL_GameControllerButton b) {
+    if (swap_ab) { if (b == SDL_CONTROLLER_BUTTON_A) b = SDL_CONTROLLER_BUTTON_B; else if (b == SDL_CONTROLLER_BUTTON_B) b = SDL_CONTROLLER_BUTTON_A; }
+    switch (b) {
+        case SDL_CONTROLLER_BUTTON_A: open_focus(); break;
+        case SDL_CONTROLLER_BUTTON_B:
+            if (btn_select && book_mode) { g_book_swap = !g_book_swap; top_dirty = true; say("Pages swapped between the screens"); }
+            else go_back();
+            break;
+        case SDL_CONTROLLER_BUTTON_X: if (btn_select) cycle_mode(); else go_fwd(); break;
+        case SDL_CONTROLLER_BUTTON_Y:
+            if (btn_select) {   // quick data saver: images + styles off / on
+                bool on = g_set.images || g_set.css;
+                g_set.images = g_set.css = !on; g_set.maxkb = on ? 300 : 8192;
+                save_settings(); apply_settings();
+                say(on ? "Light mode ON (no images or styles)" : "Light mode off");
+                reload();
+            } else reload();
+            break;
+        case SDL_CONTROLLER_BUTTON_DPAD_LEFT: move_focus(-1); break;
+        case SDL_CONTROLLER_BUTTON_DPAD_RIGHT: move_focus(1); break;
+        case SDL_CONTROLLER_BUTTON_LEFTSHOULDER:
+            if (btn_select) zoom(-1); else if (book_mode) book_prev(); else { scroll_y -= topP.h * 9 / 10; clamp_scroll(); top_dirty = true; } break;
+        case SDL_CONTROLLER_BUTTON_RIGHTSHOULDER:
+            if (btn_select) zoom(1); else if (book_mode) book_next(); else { scroll_y += topP.h * 9 / 10; clamp_scroll(); top_dirty = true; } break;
+        case SDL_CONTROLLER_BUTTON_START: if (btn_select) run = false; else navigate("about:home"); break;
+        default: break;
+    }
+}
+
+static void take_result() {
+    Result r;
+    {
+        std::lock_guard<std::mutex> lk(g_jobmx);
+        if (!g_res.ready) return;
+        if (g_res.gen != g_gen.load()) { g_res = Result(); return; }
+        r = std::move(g_res); g_res = Result();
+    }
+    if (r.final_url == cur_final && r.fields.size() == g_fields.size())   // same page re-laid out (zoom): keep typed text
+        for (size_t i = 0; i < r.fields.size(); i++) {
+            Field& n = r.fields[i]; const Field& o = g_fields[i];
+            if (n.type == o.type && (n.text || n.select || n.toggle || n.file)) { n.value = o.value; n.sel = o.sel; n.checked = o.checked; n.filepath = o.filepath; }
+        }
+    g_fields = r.fields; g_forms = r.forms;
+    doc = r.doc; cur_html = r.html; cur_final = r.final_url; cur_title = r.title; if (!r.reuse) cur_info = r.info;
+    g_cont.disp_base = r.base; links = r.links; focus_link = -1;
+    page_w = r.width; page_h = r.height;
+    scroll_y = pending_scroll; pending_scroll = 0;
+    scroll_x = 0; clamp_scroll();
+    if (book_mode) { collect_items(); book_goto(scroll_y); }
+    loading = false; top_dirty = bot_dirty = true;
+    if (getenv("BR_FOCUS")) { focus_link = std::min((int)links.size() - 1, atoi(getenv("BR_FOCUS"))); }
+    if (hidx >= 0 && cur_final != "about:home" && !cur_final.empty() && hist[hidx].url != cur_final) {
+        // redirected: show the final address
+    }
+    if (cur_final.rfind("about:", 0) != 0) { addr = cur_final; addr_fresh = true; }
+    if (chooser_on) close_chooser();
+    if (field_active >= 0) { field_active = -1; apply_layout(); }
+    LOG("loaded %s (%dx%d, %zu links, %zu fields)", cur_final.c_str(), page_w, page_h, links.size(), g_fields.size());
+}
+
+int main(int argc, char** argv) {
+    g_debug = getenv("BR_DEBUG") && atoi(getenv("BR_DEBUG"));
+    setvbuf(stdout, nullptr, _IOLBF, 0);
+    {   // directory of the executable
+        char* p = SDL_GetBasePath();
+        if (p) { g_dir = p; while (g_dir.size() > 1 && g_dir.back() == '/') g_dir.pop_back(); SDL_free(p); }
+    }
+    bool native = false, fullscreen = false; string start_url;
+    for (int i = 1; i < argc; i++) {
+        string a = argv[i];
+        if (a == "--native") native = true;
+        else if (a == "--fullscreen") fullscreen = true;
+        else if (a == "--auto" || a == "--single" || a == "--dual" || a == "--side" || a == "--stack") {}
+        else if (a[0] != '-') start_url = a;
+    }
+    swap_ab = getenv("BR_SWAP_AB") && atoi(getenv("BR_SWAP_AB"));
+    g_insecure = getenv("BR_INSECURE") && atoi(getenv("BR_INSECURE"));
+    if (getenv("BR_UA") && *getenv("BR_UA")) g_ua = getenv("BR_UA");
+    g_cookie_path = g_dir + "/cookies.txt";
+    load_settings();
+    if (getenv("BR_COOKIES") && !atoi(getenv("BR_COOKIES"))) g_set.cookies = false;     // environment overrides the saved setting
+    if (getenv("BR_IMAGES") && !atoi(getenv("BR_IMAGES"))) g_set.images = false;
+    apply_settings();
+    curl_global_init(CURL_GLOBAL_DEFAULT);
+    {
+        vector<string> cas;
+        if (getenv("BR_CA")) cas.push_back(getenv("BR_CA"));
+        cas.push_back(g_dir + "/cacert.pem");
+        for (const char* p : {"/etc/ssl/certs/ca-certificates.crt", "/etc/pki/tls/certs/ca-bundle.crt", "/etc/ssl/cert.pem", "/etc/ssl/ca-bundle.pem"}) cas.push_back(p);
+        for (auto& c : cas) { FILE* f = fopen(c.c_str(), "rb"); if (f) { fclose(f); g_cainfo = c; break; } }
+        LOG("CA bundle: %s", g_cainfo.empty() ? "(none, libcurl default)" : g_cainfo.c_str());
+    }
+    load_fonts();
+
+    if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMECONTROLLER | SDL_INIT_EVENTS) != 0) { LOG("SDL_Init: %s", SDL_GetError()); return 1; }
+    LOG("SDL video driver: %s, displays: %d", SDL_GetCurrentVideoDriver() ? SDL_GetCurrentVideoDriver() : "?", SDL_GetNumVideoDisplays());
+    SDL_Rect db{0, 0, 1024, 768};
+    int W = 1024, H = 768;
+    if (const char* ws = getenv("BR_WINDOW")) sscanf(ws, "%dx%d", &W, &H);
+    if (native || fullscreen) { if (SDL_GetDisplayBounds(0, &db) == 0) { W = db.w; H = db.h; } }
+    Uint32 wf = SDL_WINDOW_SHOWN | (fullscreen ? SDL_WINDOW_FULLSCREEN_DESKTOP : 0);
+    win = SDL_CreateWindow("Lite Browser", SDL_WINDOWPOS_UNDEFINED, SDL_WINDOWPOS_UNDEFINED, W, H, wf);
+    if (!win) { LOG("SDL_CreateWindow: %s", SDL_GetError()); return 1; }
+    ren = SDL_CreateRenderer(win, -1, 0);
+    if (!ren) ren = SDL_CreateRenderer(win, -1, SDL_RENDERER_SOFTWARE);
+    if (!ren) { LOG("SDL_CreateRenderer: %s", SDL_GetError()); return 1; }
+    SDL_GetWindowSize(win, &winW, &winH);
+    SDL_GetRendererOutputSize(ren, &outW, &outH);
+    LOG("window %dx%d output %dx%d", winW, winH, outW, outH);
+    FB.w = outW; FB.h = outH; FB.px.assign((size_t)FB.w * FB.h, 0xFF000000u);
+    tex = SDL_CreateTexture(ren, SDL_PIXELFORMAT_ARGB8888, SDL_TEXTUREACCESS_STREAMING, FB.w, FB.h);
+    if (!tex) { LOG("SDL_CreateTexture: %s", SDL_GetError()); return 1; }
+
+    // panel layout
+    string lay = getenv("BR_LAYOUT") ? getenv("BR_LAYOUT") : (FB.w >= FB.h * 18 / 10 ? "side" : "stack");
+    Rect p1, p2;
+    if (lay == "side") { p1 = {0, 0, FB.w / 2, FB.h}; p2 = {FB.w / 2, 0, FB.w - FB.w / 2, FB.h}; }
+    else { p1 = {0, 0, FB.w, FB.h / 2}; p2 = {0, FB.h / 2, FB.w, FB.h - FB.h / 2}; }
+    bool swp = getenv("BR_SWAP") && atoi(getenv("BR_SWAP"));
+    topP = swp ? p2 : p1; botP = swp ? p1 : p2;
+    U = std::max(0.45f, std::min(2.0f, std::min(botP.w / 1024.0f, botP.h / 768.0f)));
+    g_base_px = std::max(14, (int)(20 * std::min(topP.w / 1024.0f, 1.5f)));
+    font_px = (int)lround(16 * zoom_scale());
+    LOG("layout %s top=%d,%d %dx%d bottom=%d,%d %dx%d ui-scale %.2f", lay.c_str(), topP.x, topP.y, topP.w, topP.h, botP.x, botP.y, botP.w, botP.h, U);
+
+    if (const char* gdb = getenv("BR_GCDB")) { int n = SDL_GameControllerAddMappingsFromFile(gdb); LOG("controller db %s: %d", gdb, n); }
+    for (int i = 0; i < SDL_NumJoysticks() && i < 8; i++) if (SDL_IsGameController(i)) { pads[i] = SDL_GameControllerOpen(i); LOG("pad %d: %s", i, SDL_GameControllerName(pads[i])); }
+    SDL_StartTextInput();
+
+    std::thread worker(worker_main);
+    physOther = topP; physTouch = botP; pageArea = topP;
+    int m0 = getenv("BR_TOUCH") ? atoi(getenv("BR_TOUCH")) : 0;
+    set_mode(m0 < 0 ? 0 : m0 > 3 ? 3 : m0);
+    string home = getenv("BR_HOME") ? getenv("BR_HOME") : "about:home";
+    navigate(start_url.empty() ? home : normalize_input(start_url));
+
+    vector<string> taps;   // test hook: BR_TAPS="k:a,k:b,b:Back,w" (key label / button label / wait a frame)
+    if (const char* t = getenv("BR_TAPS")) { string a = t; size_t p = 0; while (p <= a.size()) { size_t q = a.find(',', p); if (q == string::npos) q = a.size(); taps.push_back(a.substr(p, q - p)); p = q + 1; } }
+    size_t tap_i = 0; int tap_wait = 0;
+    const char* shot = getenv("BR_SHOT");
+    int shot_frames = 0;
+    Uint32 last = SDL_GetTicks();
+    while (run) {
+        SDL_Event e;
+        while (SDL_PollEvent(&e)) {
+            switch (e.type) {
+                case SDL_QUIT: run = false; break;
+                case SDL_MOUSEBUTTONDOWN:
+                    if (e.button.which == SDL_TOUCH_MOUSEID) break;
+                    DBG("mouse down %d,%d", e.button.x, e.button.y);
+                    pointer_down(to_px_x((float)e.button.x), to_px_y((float)e.button.y)); break;
+                case SDL_MOUSEBUTTONUP: if (e.button.which != SDL_TOUCH_MOUSEID) pointer_up(); break;
+                case SDL_FINGERDOWN: {
+                    DBG("finger down %.3f,%.3f", e.tfinger.x, e.tfinger.y);
+                    g_fingers[e.tfinger.fingerId] = {e.tfinger.x * outW, e.tfinger.y * outH};
+                    if (g_fingers.size() == 2) {   // second finger: pinch to zoom, cancel the one-finger gesture
+                        g_pinch = true; g_drag = g_dragging = c_drag = b_drag = false;
+                        auto it = g_fingers.begin(); auto a = it->second; auto b = (++it)->second;
+                        g_pinch_d0 = hypotf(a.first - b.first, a.second - b.second);
+                    } else if (g_fingers.size() == 1 && !g_pinch) pointer_down((int)(e.tfinger.x * outW), (int)(e.tfinger.y * outH));
+                    break;
+                }
+                case SDL_FINGERMOTION:
+                    if (g_fingers.count(e.tfinger.fingerId)) g_fingers[e.tfinger.fingerId] = {e.tfinger.x * outW, e.tfinger.y * outH};
+                    if (g_pinch) {
+                        if (g_fingers.size() >= 2 && g_pinch_d0 > 10) {
+                            auto it = g_fingers.begin(); auto a = it->second; auto b = (++it)->second;
+                            float d = hypotf(a.first - b.first, a.second - b.second), ratio = d / g_pinch_d0;
+                            if (ratio > 1.25f) { zoom(1); g_pinch_d0 = d; } else if (ratio < 0.8f) { zoom(-1); g_pinch_d0 = d; }
+                        }
+                    } else pointer_move((int)(e.tfinger.x * outW), (int)(e.tfinger.y * outH));
+                    break;
+                case SDL_FINGERUP:
+                    g_fingers.erase(e.tfinger.fingerId);
+                    if (g_pinch) { if (g_fingers.empty()) g_pinch = false; }   // swallow the lifts that end a pinch
+                    else pointer_up();
+                    break;
+                case SDL_MOUSEMOTION:
+                    if (e.motion.which != SDL_TOUCH_MOUSEID && (e.motion.state & SDL_BUTTON_LMASK)) pointer_move(to_px_x((float)e.motion.x), to_px_y((float)e.motion.y));
+                    break;
+                case SDL_TEXTINPUT: text_type(e.text.text); break;
+                case SDL_KEYDOWN:
+                    if (e.key.keysym.sym == SDLK_RETURN) { if (field_active >= 0 && g_fields[field_active].area) text_type("\n"); else if (field_active >= 0) submit_form(g_fields[field_active].form, -1); else { string u = normalize_input(addr); if (!u.empty()) navigate(u); } }
+                    else if (e.key.keysym.sym == SDLK_BACKSPACE) text_bksp();
+                    else if (e.key.keysym.sym == SDLK_ESCAPE) run = false;
+                    else if (e.key.keysym.sym == SDLK_DOWN) { scroll_y += 80; clamp_scroll(); top_dirty = true; }
+                    else if (e.key.keysym.sym == SDLK_UP) { scroll_y -= 80; clamp_scroll(); top_dirty = true; }
+                    else if (e.key.keysym.sym == SDLK_TAB) move_focus(1);
+                    else if (e.key.keysym.sym == SDLK_F1) open_focus();
+                    break;
+                case SDL_CONTROLLERDEVICEADDED:
+                    if (e.cdevice.which < 8 && !pads[e.cdevice.which]) pads[e.cdevice.which] = SDL_GameControllerOpen(e.cdevice.which);
+                    break;
+                case SDL_CONTROLLERBUTTONDOWN:
+                    DBG("pad button %d", e.cbutton.button);
+                    if (chooser_on && e.cbutton.button != SDL_CONTROLLER_BUTTON_BACK) { chooser_pad(e.cbutton.button); break; }
+                    if (e.cbutton.button == SDL_CONTROLLER_BUTTON_BACK) btn_select = true;
+                    else if (e.cbutton.button == SDL_CONTROLLER_BUTTON_DPAD_UP) dpad_up = true;
+                    else if (e.cbutton.button == SDL_CONTROLLER_BUTTON_DPAD_DOWN) dpad_down = true;
+                    else pad_button((SDL_GameControllerButton)e.cbutton.button);
+                    break;
+                case SDL_CONTROLLERBUTTONUP:
+                    if (e.cbutton.button == SDL_CONTROLLER_BUTTON_BACK) btn_select = false;
+                    else if (e.cbutton.button == SDL_CONTROLLER_BUTTON_DPAD_UP) dpad_up = false;
+                    else if (e.cbutton.button == SDL_CONTROLLER_BUTTON_DPAD_DOWN) dpad_down = false;
+                    break;
+                case SDL_CONTROLLERAXISMOTION:
+                    if (e.caxis.axis == SDL_CONTROLLER_AXIS_LEFTY) axis_y = std::abs(e.caxis.value) > 8000 ? e.caxis.value : 0;
+                    else if (e.caxis.axis == SDL_CONTROLLER_AXIS_LEFTX) axis_x = std::abs(e.caxis.value) > 8000 ? e.caxis.value : 0;
+                    break;
+            }
+        }
+        Uint32 now = SDL_GetTicks();
+        float dt = std::min(0.1f, (now - last) / 1000.0f); last = now;
+        float sy = (dpad_down ? 1.0f : 0.0f) - (dpad_up ? 1.0f : 0.0f) + axis_y / 32768.0f;
+        if (book_mode && sy != 0) { g_bstack.clear(); book_need_snap = true; }
+        if (sy != 0 || (!book_mode && axis_x != 0)) {
+            scroll_y += (int)lroundf(sy * 900 * dt * (topP.h / 768.0f + 0.3f));
+            scroll_x += (int)lroundf(axis_x / 32768.0f * 700 * dt);
+            clamp_scroll(); top_dirty = true;
+        }
+        if ((std::fabs(fling_vy) > 30 || std::fabs(fling_vx) > 30) && !g_drag) {
+            int oy = scroll_y, ox = scroll_x;
+            scroll_y += (int)lroundf(fling_vy * dt); scroll_x += (int)lroundf(fling_vx * dt);
+            clamp_scroll(); top_dirty = true;
+            if (book_mode) g_bstack.clear();
+            float k = powf(0.08f, dt); fling_vy *= k; fling_vx *= k;
+            if (scroll_y == oy) fling_vy = 0;
+            if (scroll_x == ox) fling_vx = 0;
+        }
+        if (book_mode && book_need_snap && !b_drag && sy == 0 && std::fabs(fling_vy) <= 30) {   // free scroll finished: start the page on a line
+            scroll_y = snap_line(scroll_y); clamp_scroll(); book_need_snap = false; top_dirty = true;
+        }
+        if (bksp_held && now > bksp_next) { text_bksp(); bksp_next = now + 70; }
+        if (msg_until && now > msg_until) { msg_until = 0; bot_dirty = true; }
+        take_result();
+        if (tap_i < taps.size() && doc && !loading && tap_wait-- <= 0) {
+            string t = taps[tap_i++];
+            if (t.rfind("k:", 0) == 0) { for (auto& k : (kb_overlay() ? okeys : keys)) if (k.k.label == t.substr(2)) { pointer_down(k.r.x + k.r.w / 2, k.r.y + k.r.h / 2); pointer_up(); break; } }
+            else if (t.rfind("b:", 0) == 0) {
+                if (book_mode) { for (auto& b : bbtns) if (b.label == t.substr(2)) { int sx, sy; virt_to_dev(ktouch(), b.r.x + b.r.w / 2, b.r.y + b.r.h / 2, sx, sy); pointer_down(sx, sy); pointer_up(); break; } }
+                else for (auto& b : (touch_mode ? tbtns : btns)) if (b.label == t.substr(2)) { pointer_down(b.r.x + 5, b.r.y + 5); pointer_up(); break; }
+            }
+            else if (t == "o") open_focus();
+            else if (t.rfind("c:", 0) == 0) chooser_pick(atoi(t.c_str() + 2));
+            else if (t == "n") move_focus(1);
+            else if (t.rfind("l:", 0) == 0) {
+                size_t i = (size_t)atoi(t.c_str() + 2);
+                if (i < links.size()) {
+                    auto& r = links[i].r; int sx, sy;
+                    if (book_mode) {
+                        auto g = bgeo(); int e0 = book_break(scroll_y), cy = r.y + r.h / 2, pg = cy < e0 ? 0 : 1, ys = pg == 0 ? scroll_y : e0;
+                        virt_to_dev(pg, g.M + r.x + r.w / 2, g.M + cy - ys, sx, sy);
+                    } else page_to_screen(r.x + r.w / 2 - scroll_x, r.y + r.h / 2 - scroll_y, sx, sy);
+                    pointer_down(sx, sy); pointer_up();
+                }
+            }
+            else if (t.rfind("v:", 0) == 0) {   // book: vertical drag on the touch page by N page pixels (negative = finger up)
+                auto g = bgeo(); int n = atoi(t.c_str() + 2), a, b, c, d2;
+                virt_to_dev(ktouch(), g.PWv / 2, g.PHv / 2 - n / 2, a, b);
+                virt_to_dev(ktouch(), g.PWv / 2, g.PHv / 2 + n / 2, c, d2);
+                pointer_down(a, b); pointer_move((a + c) / 2, (b + d2) / 2); pointer_move(c, d2); b_lt = SDL_GetTicks() - 1000; pointer_up();
+            }
+            else if (t == "s:L" || t == "s:R") {   // book swipe: left = next spread
+                auto g = bgeo(); int a, b, c, d2;
+                int dir = t == "s:L" ? -1 : 1;
+                virt_to_dev(ktouch(), g.PWv / 2 - dir * 150, g.PHv / 2, a, b);
+                virt_to_dev(ktouch(), g.PWv / 2 + dir * 150, g.PHv / 2, c, d2);
+                pointer_down(a, b); pointer_move((a + c) / 2, (b + d2) / 2); pointer_move(c, d2); pointer_up();
+            }
+            else if (t.rfind("d:", 0) == 0) { int d = atoi(t.c_str() + 2), cx = physTouch.x + physTouch.w / 2, cy = physTouch.y + (physTouch.h - (int)(64 * U)) / 2; pointer_down(cx, cy); for (int i = 1; i <= 10; i++) pointer_move(cx, cy + d * i / 10); g_lt = 0; pointer_up(); }
+            tap_wait = t == "w" ? 20 : 2;
+        }
+        if (loading) { static Uint32 t = 0; if (now - t > 300) { t = now; bot_dirty = true; } }
+        present();
+        if (shot && doc && !loading && tap_i >= taps.size() && ++shot_frames >= 8) {
+            SDL_Surface* s = SDL_CreateRGBSurfaceFrom(FB.px.data(), FB.w, FB.h, 32, FB.w * 4, 0x00FF0000, 0x0000FF00, 0x000000FF, 0xFF000000);
+            SDL_SaveBMP(s, shot); SDL_FreeSurface(s);
+            LOG("screenshot saved to %s", shot);
+            run = false;
+        }
+        SDL_Delay(loading ? 30 : 16);
+    }
+    {
+        std::lock_guard<std::mutex> lk(g_jobmx);
+        g_quit = true; g_gen++;
+        g_jobcv.notify_all();
+    }
+    worker.join();
+    SDL_Quit();
+    _exit(0);   // skip static destructors (litehtml documents hold font pointers owned by the container)
+}
