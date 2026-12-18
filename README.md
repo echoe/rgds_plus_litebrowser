@@ -1,4 +1,4 @@
-# Lite Browser (v0.0.1) - dual-screen light no-javascript web browser for BananaOS / PortMaster
+# Lite Browser (v0.0.2) - dual-screen light no-javascript web browser for BananaOS / PortMaster
 
 The top screen displays content, the bottom screen displays a keyboard. Swap screens to scroll pages. Use Book mode in order to hold it like a book and read web pages. Download files to your device [they go to ports/litebrowser/downloads] and use History to go to previous pages if you want.
 
@@ -17,7 +17,7 @@ The home page is just bookmarks. A first run adds a Wikipedia bookmark; it can b
 ## Using it
 - **Bottom screen:** tap the address bar and type (typing replaces the old address), **Go** opens it. Anything that isn't a URL becomes a DuckDuckGo search.
   Buttons: Back, Fwd, Reload, Home, Mark, Zoom-, Zoom+, Swap, Book, Settings, Quit. Keys: Shift, ?123 symbols, `<`, `>`, `/`, Del.
-- **Pad:** D-pad up/down or left stick scroll (D-Pad up/down turn page in book mode).
+- **Pad:** D-pad up/down or left stick scroll (D-Pad up/down turns the page in book mode).
   D-pad left/right select the previous/next link or form control (orange box). **A** activates a selection.
   **B** goes back, **X** goes forward, **Y** reloads the page.
   **L/R** does page up/down (and turns the page in book mode). **Select+B** swaps the book pages between screens. **Start** goes to the homepage.
