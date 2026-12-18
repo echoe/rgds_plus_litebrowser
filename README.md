@@ -7,6 +7,9 @@ The top screen displays content, the bottom screen displays a keyboard. Swap scr
 2. Copy `dist/LiteBrowser.sh` and the whole `dist/litebrowser/` folder into `roms/ports/` (side by side). `chmod +x LiteBrowser.sh`.
 3. Run it. Everything is logged to `litebrowser/log.txt`.
 
+If you're zipping it for distribution, just:
+`cd litebrowser; zip -r litebrowser.zip *`
+
 ## Home page and bookmarks
 The home page is just bookmarks. A first run adds DuckDuckGo and Wikipedia; every bookmark has a **remove** link next to it.
 **Mark** on any page adds or removes a bookmark. They live in `litebrowser/bookmarks.txt` (url, TAB, title). **Help** is linked at the bottom; **Settings** is a button on the main button row.
