@@ -39,5 +39,9 @@ podman run --rm --platform linux/arm64 -v "$PWD":/src:Z -w /src "$IMAGE" bash -c
     grep -Ev "/(libc|libm|libdl|libpthread|librt|libresolv|libutil)\.so" | while read -r l; do cp -L "$l" '"$OUT"'/libs.aarch64/; done
   cp -L /usr/lib/aarch64-linux-gnu/libcurl.so.4 '"$OUT"'/libs.aarch64/
 '
+# --- add metadata ---
+for f in screenshot.png screenshot.jpg cover.png cover.jpg port.json gameinfo.xml README.md; do
+  [ -f "$f" ] && cp -f "$f" dist/litebrowser/
+done
 echo
 echo "Done. Copy dist/LiteBrowser.sh and dist/litebrowser/ to roms/ports/ on the device (keep them side by side)."

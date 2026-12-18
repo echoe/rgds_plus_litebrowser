@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<gameList>
+  <game>
+    <path>./LiteBrowser.sh</path>
+    <name>Lite Browser</name>
+    <desc>Lite Browser is a basic, no-javascript web browser.</desc>
+    <releasedate>20261218T000000</releasedate>
+    <developer>echoe</developer>
+    <publisher>echoe</publisher>
+    <genre>Utility</genre>
+    <image>./litebrowser/screenshot.jpg</image>
+  </game>
+</gameList>
