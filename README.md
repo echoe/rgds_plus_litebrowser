@@ -1,4 +1,4 @@
-# Lite Browser (v0.0.2) - dual-screen light no-javascript web browser for BananaOS / PortMaster
+# Lite Browser (v0.0.3) - dual-screen light no-javascript web browser for BananaOS / PortMaster
 
 The top screen displays content, the bottom screen displays a keyboard. Swap screens to scroll pages. Use Book mode in order to hold it like a book and read web pages. Download files to your device [they go to ports/litebrowser/downloads] and use History to go to previous pages if you want.
 
@@ -21,7 +21,7 @@ The home page is just bookmarks. A first run adds a Wikipedia bookmark; it can b
   D-pad left/right select the previous/next link or form control (orange box). **A** activates a selection.
   **B** goes back, **X** goes forward, **Y** reloads the page.
   **L/R** does page up/down (and turns the page in book mode). **Select+B** swaps the book pages between screens. **Start** goes to the homepage.
-  **Select+L/R** zooms in/out, **Select+Y** turns light mode on/off, **Select+X** cycles the screen modes, **Select+Start** quits.
+  **Select+L/R** zooms in/out, **Select+Y** turns light mode on/off, **Select+X** cycles the screen modes, **Select+A** takes a screenshot, **Select+Start** quits.
 
 ## Screen modes
 1. *Normal:* page on the top screen, address bar + keyboard on the touchscreen.
@@ -38,6 +38,9 @@ The home page is just bookmarks. A first run adds a Wikipedia bookmark; it can b
 
 ## Zoom
 **Zoom-** / **Zoom+** (50% to 300%), **Select+L/R**, or **pinch** on the touchscreen. It scales all text. The level is remembered - reset it in Settings.
+
+## Screenshots
+Pressing Select+A takes a screenshot in .bmp format. Screenshots are saved within the /ports/litebrowser folder. The progress bar lets you know the exact name of the screenshot you take.
 
 ## Settings and loading less data (the **Settings** button)
 - **Images** on/off, **Page styles** (stylesheets) on/off, **Page size limit** (300 KB / 1 MB / 8 MB; bigger pages are cut off with a notice),

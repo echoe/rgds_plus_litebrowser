@@ -2697,6 +2697,7 @@ static int to_px_y(float v) { return (int)(v * outH / std::max(1, winH)); }
 
 static SDL_GameController* pads[8];
 static bool btn_select = false;
+static bool want_shot = false;
 static int axis_y = 0, axis_x = 0;
 static bool dpad_up = false, dpad_down = false;
 static bool swap_ab = false;
@@ -2711,7 +2712,7 @@ static void chooser_pad(int b) {
 static void pad_button(SDL_GameControllerButton b) {
     if (swap_ab) { if (b == SDL_CONTROLLER_BUTTON_A) b = SDL_CONTROLLER_BUTTON_B; else if (b == SDL_CONTROLLER_BUTTON_B) b = SDL_CONTROLLER_BUTTON_A; }
     switch (b) {
-        case SDL_CONTROLLER_BUTTON_A: open_focus(); break;
+        case SDL_CONTROLLER_BUTTON_A: if (btn_select) want_shot = true; else open_focus(); break;
         case SDL_CONTROLLER_BUTTON_B:
             if (btn_select && book_mode) { g_book_swap = !g_book_swap; top_dirty = true; say("Pages swapped between the screens"); }
             else go_back();
@@ -3007,6 +3008,15 @@ int main(int argc, char** argv) {
             if (g_pct.load() != lastp) { lastp = g_pct.load(); top_dirty = true; }   // the bar over the page moves
         }
         present();
+        if (want_shot) {
+            want_shot = false;
+            string path = g_dir + "/shot-" + std::to_string((unsigned)SDL_GetTicks()) + ".bmp";
+            SDL_Surface* ss = SDL_CreateRGBSurfaceFrom(FB.px.data(), FB.w, FB.h, 32, FB.w * 4, 0x00FF0000, 0x0000FF00, 0x000000FF, 0xFF000000);
+            if (ss && SDL_SaveBMP(ss, path.c_str()) == 0) say("Saved " + path);
+            else say("Screenshot failed");
+            if (ss) SDL_FreeSurface(ss);
+            LOG("screenshot saved to %s", path.c_str());
+        }
         if (shot && getenv("BR_SHOT_AT_PCT") && loading && g_pct.load() >= atoi(getenv("BR_SHOT_AT_PCT"))) {
             draw_top(); draw_bottom();
             SDL_Surface* sf2 = SDL_CreateRGBSurfaceFrom(FB.px.data(), FB.w, FB.h, 32, FB.w * 4, 0x00FF0000, 0x0000FF00, 0x000000FF, 0xFF000000);
