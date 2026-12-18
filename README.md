@@ -1,31 +1,26 @@
 # Lite Browser (v0.2) - dual-screen web browser for BananaOS / PortMaster
 
-Top screen = the page. Bottom (touch) screen = address bar, nav buttons and an on-screen keyboard (or the page itself, see *Screen modes*).
-SDL2 + litehtml (HTML/CSS layout, **no JavaScript**) + libcurl (HTTPS) + stb_truetype/stb_image.
+The top screen displays content, the bottom screen displays a keyboard. Swap screens to scroll pages. Use Book mode in order to hold it like a book and read web pages. Download files to your device [in the program's own folder] and use History to go to previous pages if you want.
 
 ## Build and install
-1. On the Fedora box: `./build_litebrowser.sh` (podman, arm64 container; the first run takes a while under emulation).
-   Set `IMAGE=...` to use the same base image as your other ports. The default (Debian bullseye) is archived, so the script points apt at archive.debian.org.
+1. On Fedora,`./build_litebrowser.sh` (podman, arm64 container; the first run takes a while under emulation).
 2. Copy `dist/LiteBrowser.sh` and the whole `dist/litebrowser/` folder into `roms/ports/` (side by side). `chmod +x LiteBrowser.sh`.
-3. Run it. Everything is logged to `litebrowser/log.txt`: send that file if anything misbehaves.
-
-`LiteBrowser.sh` reuses `Fmvoice.sh`'s two-panel setup (evdev + SDL_BANANA_PANELS=side, one 2048x768 window, bottom backlight on).
-If the page and keyboard are on the wrong screens, run with `BR_SWAP=1`.
+3. Run it. Everything is logged to `litebrowser/log.txt`.
 
 ## Home page and bookmarks
-The home page is just your bookmarks. A first run adds DuckDuckGo and Wikipedia; every bookmark (those two included) has a **remove** link next to it.
+The home page is just bookmarks. A first run adds DuckDuckGo and Wikipedia; every bookmark has a **remove** link next to it.
 **Mark** on any page adds or removes a bookmark. They live in `litebrowser/bookmarks.txt` (url, TAB, title). **Help** is linked at the bottom; **Settings** is a button on the main button row.
 
 ## Using it
 - **Bottom screen:** tap the address bar and type (typing replaces the old address), **Go** opens it. Anything that isn't a URL becomes a DuckDuckGo search.
-  Buttons: Back, Fwd, Reload, Home, Mark, Zoom-, Zoom+, Swap, Book, Settings, Quit. Keys: Shift, ?123 symbols, `.com`, `/`, Del (hold to repeat).
+  Buttons: Back, Fwd, Reload, Home, Mark, Zoom-, Zoom+, Swap, Book, Settings, Quit. Keys: Shift, ?123 symbols, `<`, `>`, `/`, Del.
 - **Pad:** D-pad up/down or left stick scroll; D-pad left/right select the previous/next link or form control (orange box), **A** activates it;
   **B** back, **X** forward, **Y** reload, **L/R** page up/down (turn the page in book mode), **Select+B** swap the book pages, **Start** home.
   **Select+L/R** zoom, **Select+Y** light mode on/off, **Select+X** cycle the screen modes, **Select+Start** quit.
 
 ## Screen modes
 1. *Normal:* page on the top screen, address bar + keyboard on the touchscreen.
-2. *Touch-browse* (**Swap**): page on the touchscreen. Drag to scroll (flick for momentum), tap links, tap a text box to bring up a keyboard under the page.
+2. *Touch-browse* (**Swap**): page on the touchscreen. Drag to scroll (flick for momentum), tap links, tap a text box to bring up a [half-size] keyboard under the page.
    A button bar sits at the bottom of that screen; **Keys** returns to normal.
 3. *Wide* (**Wide** in touch-browse): the page spans both screens as one tall page. **Split** goes back.
 4. *Book* (**Book**): hold the device on its side. The text is set in a serif face as two pages, one per screen, with a shaded spine; page breaks fall
@@ -37,8 +32,7 @@ The home page is just your bookmarks. A first run adds DuckDuckGo and Wikipedia;
    The toolbar (Back, Fwd, Home, Mark, Zoom-, Zoom+, Swap, Flip, Exit) is on the touchscreen page, rotated with it. Tapping a text box leaves book mode so you can type.
 
 ## Zoom
-**Zoom-** / **Zoom+** (50% to 300%), **Select+L/R**, or **pinch** on the touchscreen (if the panel reports two fingers). It scales all text, including
-pixel-sized text, and images that use their natural size. The level is remembered. Reset it in Settings.
+**Zoom-** / **Zoom+** (50% to 300%), **Select+L/R**, or **pinch** on the touchscreen. It scales all text. The level is remembered - reset it in Settings.
 
 ## Settings and loading less data (the **Settings** button)
 - **Images** on/off, **Page styles** (stylesheets) on/off, **Page size limit** (300 KB / 1 MB / 8 MB; bigger pages are cut off with a notice),
@@ -49,13 +43,8 @@ pixel-sized text, and images that use their natural size. The level is remembere
   (e.g. `HTTP 200 - 48 KB transferred - 1.2 s`); Settings shows the session total.
 
 ## Loading, progress and not freezing the device
-- **Progress:** the status line shows `Loading 42%  -  styles 5/12, images 3/8`, with a bar under it (and a thin line along the top of the page screen).
+- **Progress:** the status line shows a line like `Loading 42%  -  styles 5/12, images 3/8`, with a bar under it (and a thin line along the top of the page screen).
   Book mode shows it in the footer of the non-touch page.
-- **Why some big sites (GitHub, ...) used to take forever:** litehtml's flexbox layout takes exponentially longer with every level of nested
-  `display:flex` (about 3-4x per level: 0.5 s, 1.3 s, 5 s, then minutes), and modern sites nest those boxes dozens deep. By default Lite Browser
-  turns `flex` and `grid` into plain blocks (the page reads as one column, which suits a small screen anyway). Sites also ship megabytes of
-  scripts and inline SVG icons the browser cannot use; those are dropped before parsing, and each page gets a style budget (16 stylesheets / 600 KB)
-  and an image budget (40 images / 24 MB of decoded pixels, no image above 6 megapixels).
 - **Errors instead of hangs:** a page that takes longer than the time limit, or needs too much memory, stops with an error page that says why.
   Big or risky pages are first laid out in a throwaway child process, which is killed if it runs too long or grows too big; the page loader also
   runs at low priority, the process has a heap cap, and a memory ceiling (about 45% of RAM) stops a job early. Turning **Simplify page layout** off
