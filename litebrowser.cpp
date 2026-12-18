@@ -236,8 +236,29 @@ struct Settings {
     bool safe_layout = true;   // turn flex/grid into plain blocks (litehtml's flex layout can hang on big sites)
     int timeout_s = 60;        // give a page this long to load before stopping it
     bool probe = true;         // try big pages in a throwaway child process first
+    uint32_t light_bg = 0xffffff, light_fg = 0x222222;   // page colors used when page styles are off (Light mode)
 };
 static Settings g_set;
+static string hex_color(uint32_t c) { char b[16]; snprintf(b, sizeof b, "#%06x", (unsigned)(c & 0xffffffu)); return b; }
+static uint32_t blend_color(uint32_t a, uint32_t b, int pb) {
+    auto mix = [&](uint32_t x, uint32_t y) { return (x * (100 - pb) + y * pb) / 100; };
+    return (mix((a >> 16) & 255, (b >> 16) & 255) << 16) | (mix((a >> 8) & 255, (b >> 8) & 255) << 8) | mix(a & 255, b & 255);
+}
+static bool parse_color(const string& s, uint32_t& out) {
+    string v = s;
+    if (v.rfind("%23", 0) == 0) v = v.substr(3);
+    if (!v.empty() && v[0] == '#') v.erase(v.begin());
+    if (v.size() == 3) { string e; for (char c : v) { if (!isxdigit((unsigned char)c)) return false; e += c; e += c; } v = e; }
+    if (v.size() != 6) return false;
+    for (char c : v) if (!isxdigit((unsigned char)c)) return false;
+    out = (uint32_t)strtol(v.c_str(), nullptr, 16);
+    return true;
+}
+static uint32_t light_link_color() {
+    uint32_t c = g_set.light_bg;
+    int lum = 2126 * (int)((c >> 16) & 255) + 7152 * (int)((c >> 8) & 255) + 722 * (int)(c & 255);
+    return lum > 140000 ? 0x0645ad : 0x7aa2ff;
+}
 static std::atomic<long long> g_bytes_total{0}, g_job_bytes{0};   // bytes actually transferred
 static thread_local bool tl_truncated = false;                    // last http_get stopped at the size limit
 
@@ -397,6 +418,10 @@ static string strip_bloat(const string& s) {
         if (tag_at(s, lt, "script")) {
             size_t p = lt + 1, e = string::npos;
             while (p < n) { size_t nx = s.find('<', p); if (nx == string::npos) break; if (nx + 8 <= n && strncasecmp(&s[nx], "</script", 8) == 0) { e = nx; break; } p = nx + 1; }
+            if (e != string::npos) { size_t g = s.find('>', e); i = g == string::npos ? n : g + 1; continue; }
+        } else if (!g_set.css && tag_at(s, lt, "style")) {
+            size_t p = lt + 1, e = string::npos;
+            while (p < n) { size_t nx = s.find('<', p); if (nx == string::npos) break; if (nx + 7 <= n && strncasecmp(&s[nx], "</style", 7) == 0) { e = nx; break; } p = nx + 1; }
             if (e != string::npos) { size_t g = s.find('>', e); i = g == string::npos ? n : g + 1; continue; }
         } else if (tag_at(s, lt, "svg")) {
             size_t p = lt; int depth = 0; bool closed = false;
@@ -875,12 +900,15 @@ static void load_settings() {
         else if (key == "safe") g_set.safe_layout = v != "0";
         else if (key == "probe") g_set.probe = v != "0";
         else if (key == "timeout") g_set.timeout_s = std::max(5, std::min(600, atoi(v.c_str())));
+        else if (key == "lbg") { uint32_t c; if (parse_color(v, c)) g_set.light_bg = c; }
+        else if (key == "lfg") { uint32_t c; if (parse_color(v, c)) g_set.light_fg = c; }
     }
     fclose(f);
 }
 static void save_settings() {
     FILE* f = fopen((g_dir + "/settings.txt").c_str(), "w");
     if (!f) return;
+    fprintf(f, "lbg=%06x\nlfg=%06x\n", (unsigned)(g_set.light_bg & 0xffffffu), (unsigned)(g_set.light_fg & 0xffffffu));
     fprintf(f, "images=%d\ncss=%d\ncookies=%d\norient=%s\nmaxkb=%d\nzoom=%d\nsafe=%d\nprobe=%d\ntimeout=%d\n", g_set.images, g_set.css, g_set.cookies, g_set.book_cw ? "cw" : "ccw", g_set.maxkb, g_set.zoom, g_set.safe_layout, g_set.probe, g_set.timeout_s);
     fclose(f);
 }
@@ -935,8 +963,8 @@ static void save_bookmarks(const vector<Bookmark>& v);
 static vector<Bookmark> load_bookmarks() {
     vector<Bookmark> v;
     FILE* f = fopen(bookmarks_path().c_str(), "r");
-    if (!f) {   // first run: just DuckDuckGo and Wikipedia, removable like any other bookmark
-        v = {{"https://lite.duckduckgo.com/lite/", "DuckDuckGo"}, {"https://en.wikipedia.org/", "Wikipedia"}};
+    if (!f) {   // first run: default bookmarks, removable like any other bookmark. add more with a , and then the same {"url", "Name"} structure
+        v = {{"https://en.wikipedia.org/", "Wikipedia"}};
         save_bookmarks(v);
         return v;
     }
@@ -958,7 +986,8 @@ static void save_bookmarks(const vector<Bookmark>& v) {
     fclose(f);
 }
 static string page_wrap(const string& body) {
-    return "<html><head><title>Lite Browser</title></head><body style=\"background:#fff;color:#222;font-family:sans-serif;margin:18px\">" + body + "</body></html>";
+    string bg = g_set.css ? "#ffffff" : hex_color(g_set.light_bg), fg = g_set.css ? "#222222" : hex_color(g_set.light_fg);
+    return "<html><head><title>Lite Browser</title></head><body style=\"background:" + bg + ";color:" + fg + ";font-family:sans-serif;margin:18px\">" + body + "</body></html>";
 }
 static string fmt_bytes(long long b) {
     if (b < 1024) return std::to_string(b) + " B";
@@ -1025,7 +1054,7 @@ static string downloads_html() {
     return page_wrap(h);
 }
 static string home_html() {
-    string h = "<h1>Lite Browser</h1><p>Type a web address or search words on the bottom screen, then tap <b>Go</b>.</p><h3>Bookmarks</h3>";
+    string h = "<h1>Lite Browser</h1><p>Type a web address or search on the bottom screen, then tap <b>Go</b>.</p><h3>Bookmarks</h3>";
     auto bm = load_bookmarks();
     if (bm.empty()) h += "<p>None. Press <b>Mark</b> on a page to add it.</p>";
     for (auto& b : bm)
@@ -1038,7 +1067,7 @@ static string help_html() {
     return page_wrap("<h1>Help</h1><h3>Screens</h3><p><b>Swap</b> puts the page on the touchscreen (drag to scroll, tap links; text boxes bring up a keyboard). "
         "<b>Wide</b> spreads the page over both screens. <b>Book</b> turns the device on its side and lays the text out as two pages: drag up/down to scroll, swipe sideways (or L/R) to turn the page, and <b>Swap</b> (or Select+B) exchanges the two pages so you can tap links on either. "
         "<b>Keys</b> goes back to the address bar and keyboard. Select+X cycles the screens.</p>"
-        "<h3>Pad</h3><p>D-pad up/down or left stick: scroll. D-pad left/right: select the previous/next link or form control, <b>A</b> activates it. "
+        "<h3>Pad</h3><p>D-pad up/down or left stick: scroll. D-pad left/right: select the previous/next link or form control, <b>A</b> activates it. Book mode: D-Pad up/down turn page."
         "<b>B</b>: back, <b>X</b>: forward, <b>Y</b>: reload, <b>L/R</b>: page up/down (turn the page in book mode), <b>Start</b>: home. "
         "<b>Select</b>+L/R: zoom, Select+Y: light mode on/off, Select+Start: quit.</p>"
         "<h3>Zoom</h3><p>Use <b>Zoom-</b> and <b>Zoom+</b>, Select+L/R, or pinch on the touchscreen.</p>"
@@ -1055,6 +1084,10 @@ static string settings_html() {
     h += "<p>Page size limit: <b>" + (g_set.maxkb >= 1024 ? std::to_string(g_set.maxkb / 1024) + " MB" : std::to_string(g_set.maxkb) + " KB") + "</b> &nbsp; "
          "<a href=\"about:set?maxkb=300\">300 KB</a> &nbsp; <a href=\"about:set?maxkb=1024\">1 MB</a> &nbsp; <a href=\"about:set?maxkb=8192\">8 MB</a> &nbsp; <a href=\"about:set?maxkb=16384\">16 MB</a></p>";
     h += "<p><a href=\"about:set?light=1\">Light mode</a> (images and styles off, 300 KB limit) &nbsp;&nbsp; <a href=\"about:set?light=0\">Normal mode</a></p>";
+    h += "<p>Light-mode colors (used when page styles are off): text <b>" + hex_color(g_set.light_fg) + "</b>, background <b>" + hex_color(g_set.light_bg) + "</b><br>" +
+         "<a href=\"about:set?theme=paper\">Paper</a> &nbsp; <a href=\"about:set?theme=sepia\">Sepia</a> &nbsp; <a href=\"about:set?theme=dark\">Dark</a> &nbsp; " +
+         "<a href=\"about:set?theme=contrast\">High contrast</a> &nbsp; <a href=\"about:set?swapcol=1\">Swap text/background</a><br>" +
+         "<small>Custom: type about:set?fg=112233&amp;bg=ffdddd in the address bar, then Go.</small></p>";
     h += "<p>Give up on a page after: <b>" + std::to_string(g_set.timeout_s) + " s</b> &nbsp; <a href=\"about:set?timeout=30\">30 s</a> &nbsp; <a href=\"about:set?timeout=60\">60 s</a> &nbsp; <a href=\"about:set?timeout=120\">2 min</a></p>";
     h += "<p>Simplify page layout (flex and grid become plain blocks): " + onoff(g_set.safe_layout, "safe") + " <br><small>Keeps big sites from freezing the browser. Turn it off only to experiment.</small></p>";
     h += "<p>Test big pages first (stops a page that would freeze or run out of memory): " + onoff(g_set.probe, "probe") + "</p>";
@@ -1155,6 +1188,11 @@ static string master_css_for(double S) {
     double E = 16 * S;
     auto px = [&](double em) { return std::to_string((int)lround(em * E)) + "px"; };
     string c = litehtml::master_css;
+    if (!g_set.css) {   // Light mode: our colors replace litehtml's default page colors
+        string bg = hex_color(g_set.light_bg), fg = hex_color(g_set.light_fg);
+        c += "html, body { background-color: " + bg + "; color: " + fg + "; }\n";
+        c += "a { color: " + hex_color(light_link_color()) + "; }\n";
+    }
     c += "\ninput { display: inline-block; width: " + px(13) + "; height: " + px(1.45) + "; padding: " + px(0.2) + " " + px(0.45) + "; border: 1px solid #767676; background-color: #ffffff; color: #000000; }\n";
     c += "input[type=\"submit\"], input[type=\"button\"], input[type=\"reset\"] { width: auto; height: auto; padding: " + px(0.25) + " " + px(0.9) + "; background-color: #e4e4e4; border: 1px solid #6b6b6b; }\n";
     c += "input[type=\"image\"] { width: auto; height: auto; border: 0; background-color: transparent; padding: 0; }\n";
@@ -1598,6 +1636,15 @@ static void handle_about_action(const string& url) {
         string z = query_get(url, "zoom"); if (!z.empty()) { int p = atoi(z.c_str()); g_set.zoom = 0; zoom_to(p); }
         string l = query_get(url, "light");
         if (!l.empty()) { bool on = l != "0"; g_set.images = !on; g_set.css = !on; g_set.maxkb = on ? 300 : 8192; }
+        string th = query_get(url, "theme");
+        if (th == "paper") { g_set.light_bg = 0xffffff; g_set.light_fg = 0x222222; }
+        else if (th == "sepia") { g_set.light_bg = 0xf4ecd8; g_set.light_fg = 0x3d2f1d; }
+        else if (th == "dark") { g_set.light_bg = 0x16181d; g_set.light_fg = 0xe8eaed; }
+        else if (th == "contrast") { g_set.light_bg = 0x000000; g_set.light_fg = 0xffffff; }
+        uint32_t cc;
+        string cfg = query_get(url, "fg"); if (!cfg.empty() && parse_color(urldecode(cfg), cc)) g_set.light_fg = cc;
+        string cbg = query_get(url, "bg"); if (!cbg.empty() && parse_color(urldecode(cbg), cc)) g_set.light_bg = cc;
+        string swp = query_get(url, "swapcol"); if (!swp.empty() && swp != "0") { uint32_t tc = g_set.light_fg; g_set.light_fg = g_set.light_bg; g_set.light_bg = tc; }
         save_settings(); apply_settings();
         navigate("about:settings", false);
     }
@@ -2378,7 +2425,7 @@ static void draw_book() {
     int rw = FB.w, rh = FB.h;
     g_bookbuf.assign((size_t)g.PWv * g.PHv, 0xFF000000u);
     FB.px.swap(g_bookbuf); FB.w = g.PWv; FB.h = g.PHv;       // draw on a portrait canvas, then rotate it onto a screen
-    const uint32_t paper = 0xf4ecd8;
+    const uint32_t paper = g_set.css ? 0xf4ecd8 : g_set.light_bg;
     for (int k = 0; k < 2; k++) {
         Rect full = {0, 0, g.PWv, g.PHv};
         FB.clip = full; fill_rect(full, paper);
@@ -2394,15 +2441,15 @@ static void draw_book() {
                 draw_label_center(b.r, b.label, (int)(20 * U), C_TXT);
             }
         } else {
-            fill_rect(B, 0xe6dcc0);
+            fill_rect(B, g_set.css ? 0xe6dcc0 : blend_color(g_set.light_bg, g_set.light_fg, 12));
             Font* f = ui_font((int)(20 * U));
             string pct = std::to_string(page_h > 0 ? (int)((int64_t)ys[k] * 100 / page_h) : 0) + "%";
             int pw = (int)text_w(f, pct.c_str());
             FB.clip = Rect{g.M, B.y, g.PWv - 2 * g.M - pw - 16, B.h};
             string foot = loading ? loading_text() : cur_title;
-            draw_str(f, foot.c_str(), g.M, B.y + (B.h + f->xh) / 2, 0x5a4d36);
+            draw_str(f, foot.c_str(), g.M, B.y + (B.h + f->xh) / 2, g_set.css ? 0x5a4d36 : g_set.light_fg);
             FB.clip = full;
-            draw_str(f, pct.c_str(), g.PWv - g.M - pw, B.y + (B.h + f->xh) / 2, 0x5a4d36);
+            draw_str(f, pct.c_str(), g.PWv - g.M - pw, B.y + (B.h + f->xh) / 2, g_set.css ? 0x5a4d36 : g_set.light_fg);
         }
         const Rect& P = (k == ktouch()) ? physTouch : physOther;   // rotate-blit this page onto its screen
         for (int dy = 0; dy < P.h; dy++) {
@@ -2428,7 +2475,7 @@ static void draw_top() {
     for (auto& pc : pieces) {
         const Rect R = pc.first; const int oy = pc.second;
         FB.clip = R;
-        fill_rect(R, 0xFFFFFF);
+        fill_rect(R, g_set.css ? 0xFFFFFF : g_set.light_bg);
         if (doc) {
             litehtml::position clip(R.x, R.y, R.w, R.h);
             g_cont.clips.clear();
@@ -2445,11 +2492,11 @@ static void draw_top() {
             if (page_h > topP.h) {   // scroll indicator, in virtual coordinates
                 int bh = std::max(20, (int)((int64_t)topP.h * topP.h / page_h));
                 int by = (int)((int64_t)(topP.h - bh) * scroll_y / std::max(1, page_h - topP.h));
-                fill_rect({R.x + R.w - 6, R.y + by - oy, 5, bh}, 0x000000, 90);
+                fill_rect({R.x + R.w - 6, R.y + by - oy, 5, bh}, g_set.css ? 0x000000 : g_set.light_fg, 90);
             }
         } else if (oy == 0) {
             Font* f = ui_font(28);
-            draw_str(f, loading ? "Loading..." : "No page", R.x + 30, R.y + 60, 0x555555);
+            draw_str(f, loading ? "Loading..." : "No page", R.x + 30, R.y + 60, g_set.css ? 0x555555 : blend_color(g_set.light_fg, g_set.light_bg, 35));
         }
     }
     if (chooser_on && touch_mode) draw_chooser(topP);
@@ -2872,8 +2919,8 @@ int main(int argc, char** argv) {
                     DBG("pad button %d", e.cbutton.button);
                     if (chooser_on && e.cbutton.button != SDL_CONTROLLER_BUTTON_BACK) { chooser_pad(e.cbutton.button); break; }
                     if (e.cbutton.button == SDL_CONTROLLER_BUTTON_BACK) btn_select = true;
-                    else if (e.cbutton.button == SDL_CONTROLLER_BUTTON_DPAD_UP) dpad_up = true;
-                    else if (e.cbutton.button == SDL_CONTROLLER_BUTTON_DPAD_DOWN) dpad_down = true;
+                    else if (e.cbutton.button == SDL_CONTROLLER_BUTTON_DPAD_UP) { if (book_mode) book_prev(); else dpad_up = true; }
+                    else if (e.cbutton.button == SDL_CONTROLLER_BUTTON_DPAD_DOWN) { if (book_mode) book_next(); else dpad_down = true; }
                     else pad_button((SDL_GameControllerButton)e.cbutton.button);
                     break;
                 case SDL_CONTROLLERBUTTONUP:

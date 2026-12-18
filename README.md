@@ -4,22 +4,24 @@ The top screen displays content, the bottom screen displays a keyboard. Swap scr
 
 ## Build and install
 1. On Fedora,`./build_litebrowser.sh` (podman, arm64 container; the first run takes a while under emulation).
-2. Copy `dist/LiteBrowser.sh` and the whole `dist/litebrowser/` folder into `roms/ports/` (side by side). `chmod +x LiteBrowser.sh`.
+2. Copy `dist/LiteBrowser.sh` and the whole `dist/litebrowser/` folder into `roms/ports/` (side by side).
 3. Run it. Everything is logged to `litebrowser/log.txt`.
 
 If you're zipping it for distribution, just:
 `cd litebrowser; zip -r litebrowser.zip *`
 
 ## Home page and bookmarks
-The home page is just bookmarks. A first run adds DuckDuckGo and Wikipedia; every bookmark has a **remove** link next to it.
+The home page is just bookmarks. A first run adds a Wikipedia bookmark; it can be removed like any other bookmark. Search uses DuckDuckGo (lite edition).
 **Mark** on any page adds or removes a bookmark. They live in `litebrowser/bookmarks.txt` (url, TAB, title). **Help** is linked at the bottom; **Settings** is a button on the main button row.
 
 ## Using it
 - **Bottom screen:** tap the address bar and type (typing replaces the old address), **Go** opens it. Anything that isn't a URL becomes a DuckDuckGo search.
   Buttons: Back, Fwd, Reload, Home, Mark, Zoom-, Zoom+, Swap, Book, Settings, Quit. Keys: Shift, ?123 symbols, `<`, `>`, `/`, Del.
-- **Pad:** D-pad up/down or left stick scroll; D-pad left/right select the previous/next link or form control (orange box), **A** activates it;
-  **B** back, **X** forward, **Y** reload, **L/R** page up/down (turn the page in book mode), **Select+B** swap the book pages, **Start** home.
-  **Select+L/R** zoom, **Select+Y** light mode on/off, **Select+X** cycle the screen modes, **Select+Start** quit.
+- **Pad:** D-pad up/down or left stick scroll (D-Pad up/down turn page in book mode).
+  D-pad left/right select the previous/next link or form control (orange box). **A** activates a selection.
+  **B** goes back, **X** goes forward, **Y** reloads the page.
+  **L/R** does page up/down (and turns the page in book mode). **Select+B** swaps the book pages between screens. **Start** goes to the homepage.
+  **Select+L/R** zooms in/out, **Select+Y** turns light mode on/off, **Select+X** cycles the screen modes, **Select+Start** quits.
 
 ## Screen modes
 1. *Normal:* page on the top screen, address bar + keyboard on the touchscreen.
