@@ -14,11 +14,11 @@ If the page and keyboard are on the wrong screens, run with `BR_SWAP=1`.
 
 ## Home page and bookmarks
 The home page is just your bookmarks. A first run adds DuckDuckGo and Wikipedia; every bookmark (those two included) has a **remove** link next to it.
-**Mark** on any page adds or removes a bookmark. They live in `litebrowser/bookmarks.txt` (url, TAB, title). **Settings** and **Help** are linked at the bottom.
+**Mark** on any page adds or removes a bookmark. They live in `litebrowser/bookmarks.txt` (url, TAB, title). **Help** is linked at the bottom; **Settings** is a button on the main button row.
 
 ## Using it
 - **Bottom screen:** tap the address bar and type (typing replaces the old address), **Go** opens it. Anything that isn't a URL becomes a DuckDuckGo search.
-  Buttons: Back, Fwd, Reload, Home, Mark, Zoom-, Zoom+, Swap, Book, Quit. Keys: Shift, ?123 symbols, `.com`, `/`, Del (hold to repeat).
+  Buttons: Back, Fwd, Reload, Home, Mark, Zoom-, Zoom+, Swap, Book, Settings, Quit. Keys: Shift, ?123 symbols, `.com`, `/`, Del (hold to repeat).
 - **Pad:** D-pad up/down or left stick scroll; D-pad left/right select the previous/next link or form control (orange box), **A** activates it;
   **B** back, **X** forward, **Y** reload, **L/R** page up/down (turn the page in book mode), **Select+B** swap the book pages, **Start** home.
   **Select+L/R** zoom, **Select+Y** light mode on/off, **Select+X** cycle the screen modes, **Select+Start** quit.
@@ -40,11 +40,26 @@ The home page is just your bookmarks. A first run adds DuckDuckGo and Wikipedia;
 **Zoom-** / **Zoom+** (50% to 300%), **Select+L/R**, or **pinch** on the touchscreen (if the panel reports two fingers). It scales all text, including
 pixel-sized text, and images that use their natural size. The level is remembered. Reset it in Settings.
 
-## Settings and loading less data (home page > Settings)
+## Settings and loading less data (the **Settings** button)
 - **Images** on/off, **Page styles** (stylesheets) on/off, **Page size limit** (300 KB / 1 MB / 8 MB; bigger pages are cut off with a notice),
   **Light mode** (images and styles off, 300 KB limit; also **Select+Y**), cookies on/off, and the book-mode direction. The sites are also told
-  `Save-Data: on` while light mode is on. Choices are saved in `litebrowser/settings.txt`.
-- The status line shows how much each page really transferred (e.g. `HTTP 200 - 48 KB transferred`); Settings shows the session total.
+  `Save-Data: on` while light mode is on. Images the browser cannot show (SVG, WebP, AVIF, ICO) are never downloaded.
+- **Give up on a page after** 30 s / 60 s / 2 min, **Simplify page layout** and **Test big pages first** (both explained below).
+- Choices are saved in `litebrowser/settings.txt`. The status line shows what each page really transferred and how long it took
+  (e.g. `HTTP 200 - 48 KB transferred - 1.2 s`); Settings shows the session total.
+
+## Loading, progress and not freezing the device
+- **Progress:** the status line shows `Loading 42%  -  styles 5/12, images 3/8`, with a bar under it (and a thin line along the top of the page screen).
+  Book mode shows it in the footer of the non-touch page.
+- **Why some big sites (GitHub, ...) used to take forever:** litehtml's flexbox layout takes exponentially longer with every level of nested
+  `display:flex` (about 3-4x per level: 0.5 s, 1.3 s, 5 s, then minutes), and modern sites nest those boxes dozens deep. By default Lite Browser
+  turns `flex` and `grid` into plain blocks (the page reads as one column, which suits a small screen anyway). Sites also ship megabytes of
+  scripts and inline SVG icons the browser cannot use; those are dropped before parsing, and each page gets a style budget (16 stylesheets / 600 KB)
+  and an image budget (40 images / 24 MB of decoded pixels, no image above 6 megapixels).
+- **Errors instead of hangs:** a page that takes longer than the time limit, or needs too much memory, stops with an error page that says why.
+  Big or risky pages are first laid out in a throwaway child process, which is killed if it runs too long or grows too big; the page loader also
+  runs at low priority, the process has a heap cap, and a memory ceiling (about 45% of RAM) stops a job early. Turning **Simplify page layout** off
+  re-enables the slow layout (the safety net still catches it, as long as **Test big pages first** is on).
 
 ## Forms, logins and uploads
 Plain HTML forms work (GET, POST and multipart POST). The same in every mode (tap, or D-pad + **A**).
@@ -65,6 +80,11 @@ Plain HTML forms work (GET, POST and multipart POST). The same in every mode (ta
 - HTTPS needs a sane device clock (otherwise set `BR_INSECURE=1`, or fix the time).
 - Page and images load in a background thread; at most 80 images / 30 s per page.
 
+## Tests
+`tests/` has an end-to-end test suite (51 tests: bookmarks, settings and data saving, zoom, forms and uploads, cookies, book mode, the safety limits and
+progress). It runs the real browser headless against its own local test server: `cd tests && bash build_native.sh && python3 run_tests.py`.
+See `tests/README.md`.
+
 ## Debug knobs
 `BR_DEBUG=1` logs touch/pad events. `BR_TOUCH=1|2|3` starts in touch-browse / wide / book mode. `BR_LAYOUT=side|stack`, `BR_PANELS=side|stack`, `BR_SWAP=1`,
-`BR_SWAP_AB=1`, `BR_HOME=<url>`, `BR_IMAGES=0`, `BR_COOKIES=0`, `BR_CA=<cacert.pem>`. Desktop test: `SDL_VIDEODRIVER=x11 BR_WINDOW=2048x768 ./litebrowser`.
+`BR_SWAP_AB=1`, `BR_HOME=<url>`, `BR_IMAGES=0`, `BR_COOKIES=0`, `BR_CA=<cacert.pem>`, `BR_MEM_MB=<n>` (heap cap in MB). Desktop test: `SDL_VIDEODRIVER=x11 BR_WINDOW=2048x768 ./litebrowser`.

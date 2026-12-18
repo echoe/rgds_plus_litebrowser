@@ -26,6 +26,11 @@
 #include <string>
 #include <thread>
 #include <unistd.h>
+#include <strings.h>
+#include <sys/resource.h>
+#include <sys/wait.h>
+#include <signal.h>
+#include <sys/syscall.h>
 #include <dirent.h>
 #include <functional>
 #include <numeric>
@@ -52,6 +57,8 @@ using std::vector;
 static bool g_debug = false;
 #define LOG(...) do { fprintf(stderr, __VA_ARGS__); fputc('\n', stderr); fflush(stderr); } while (0)
 #define DBG(...) do { if (g_debug) LOG(__VA_ARGS__); } while (0)
+static bool g_tlog = false;   // BR_TEST_LOG=1: extra one-line log events used by the test suite
+#define TLOG(...) do { if (g_tlog) LOG(__VA_ARGS__); } while (0)
 
 static string g_dir = ".";
 static thread_local bool tl_worker = false;
@@ -226,10 +233,117 @@ struct Settings {
     bool images = true, css = true, cookies = true, book_cw = false;
     int maxkb = 8192;   // page size limit (main document)
     int zoom = 100;     // percent
+    bool safe_layout = true;   // turn flex/grid into plain blocks (litehtml's flex layout can hang on big sites)
+    int timeout_s = 60;        // give a page this long to load before stopping it
+    bool probe = true;         // try big pages in a throwaway child process first
 };
 static Settings g_set;
 static std::atomic<long long> g_bytes_total{0}, g_job_bytes{0};   // bytes actually transferred
 static thread_local bool tl_truncated = false;                    // last http_get stopped at the size limit
+
+// --- keep a runaway page from hanging the device -------------------------------------------------
+struct JobAbort { string kind; };            // "" = superseded by a newer navigation, "time", "memory"
+static std::atomic<int> g_pct{0};            // loading progress, 0..100
+static std::atomic<long long> g_deadline_ms{0};
+static std::atomic<int> g_job_gen{0};
+static size_t g_mem_soft_kb = 400 * 1024;    // a job whose process RSS passes this is stopped
+static long long now_ms() { return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+static size_t rss_kb() {
+    FILE* f = fopen("/proc/self/statm", "r");
+    if (!f) return 0;
+    long a = 0, b = 0;
+    if (fscanf(f, "%ld %ld", &a, &b) != 2) b = 0;
+    fclose(f);
+    return (size_t)b * (size_t)(sysconf(_SC_PAGESIZE) / 1024);
+}
+static std::atomic<bool> g_guard_off{false};   // while an error page is being built
+static void guard_check() {                  // called from the loader thread at points litehtml gives us control
+    if (!tl_worker || g_guard_off.load()) return;
+    if (g_job_gen.load() != g_gen.load()) throw JobAbort{""};
+    long long d = g_deadline_ms.load();
+    if (d && now_ms() > d) throw JobAbort{"time"};
+    if (rss_kb() > g_mem_soft_kb) throw JobAbort{"memory"};
+}
+static void guard_tick() { static thread_local unsigned n = 0; if ((++n & 1023) == 0) guard_check(); }
+static void set_pct(int p) { if (p > g_pct.load()) g_pct = std::min(100, p); }
+struct ProgCtx { int gen; bool report; };
+static bool g_in_probe = false;   // true inside the throwaway child process: no network, results are discarded
+static string lower(string s);
+
+// litehtml's flexbox/grid layout can take effectively forever on real-world pages (GitHub, most modern sites) and a
+// phone-sized screen reads better as one column anyway, so flex/grid containers become plain blocks.
+static string defang_layout(const string& s) {
+    static const struct { const char* v; const char* rep; } M[] = {{"inline-flex", "inline-block"}, {"inline-grid", "inline-block"},
+        {"-webkit-inline-box", "inline-block"}, {"-webkit-box", "block"}, {"-webkit-flex", "block"}, {"-ms-flexbox", "block"}, {"flex", "block"}, {"grid", "block"}};
+    string out; out.reserve(s.size());
+    size_t i = 0, n = s.size();
+    while (i < n) {
+        size_t j = i; bool found = false;
+        for (; j + 7 <= n; j++) { char c = s[j]; if ((c == 'd' || c == 'D') && strncasecmp(&s[j], "display", 7) == 0) { found = true; break; } }
+        if (!found) { out.append(s, i, n - i); break; }
+        out.append(s, i, j - i);
+        size_t k = j + 7;
+        while (k < n && isspace((unsigned char)s[k])) k++;
+        bool done = false;
+        if (k < n && s[k] == ':') {
+            k++;
+            while (k < n && isspace((unsigned char)s[k])) k++;
+            for (auto& e : M) {
+                size_t L = strlen(e.v);
+                if (k + L <= n && strncasecmp(&s[k], e.v, L) == 0 && (k + L == n || !(isalnum((unsigned char)s[k + L]) || s[k + L] == '-'))) {
+                    out.append(s, j, k - j); out += e.rep; i = k + L; done = true; break;
+                }
+            }
+        }
+        if (!done) { out.append(s, j, 7); i = j + 7; }
+    }
+    return out;
+}
+static bool tag_at(const string& s, size_t lt, const char* tag) {   // is there "<tag" followed by a delimiter at s[lt]?
+    size_t L = strlen(tag);
+    if (lt + 1 + L > s.size() || strncasecmp(&s[lt + 1], tag, L) != 0) return false;
+    if (lt + 1 + L == s.size()) return true;
+    unsigned char c = (unsigned char)s[lt + 1 + L];
+    return !(isalnum(c) || c == '-');
+}
+// <script> blocks (megabytes of JSON on modern sites) and inline <svg> icons do nothing for us: drop them before parsing.
+static string strip_bloat(const string& s) {
+    string out; out.reserve(s.size());
+    size_t i = 0, n = s.size();
+    while (i < n) {
+        size_t lt = s.find('<', i);
+        if (lt == string::npos) { out.append(s, i, n - i); break; }
+        out.append(s, i, lt - i);
+        if (tag_at(s, lt, "script")) {
+            size_t p = lt + 1, e = string::npos;
+            while (p < n) { size_t nx = s.find('<', p); if (nx == string::npos) break; if (nx + 8 <= n && strncasecmp(&s[nx], "</script", 8) == 0) { e = nx; break; } p = nx + 1; }
+            if (e != string::npos) { size_t g = s.find('>', e); i = g == string::npos ? n : g + 1; continue; }
+        } else if (tag_at(s, lt, "svg")) {
+            size_t p = lt; int depth = 0; bool closed = false;
+            while (p < n) {
+                size_t nx = s.find('<', p);
+                if (nx == string::npos) break;
+                if (tag_at(s, nx, "svg")) depth++;
+                else if (nx + 5 <= n && strncasecmp(&s[nx], "</svg", 5) == 0) { if (--depth == 0) { size_t g = s.find('>', nx); p = g == string::npos ? n : g + 1; closed = true; break; } }
+                p = nx + 1;
+            }
+            if (closed) { i = p; continue; }
+        }
+        out.push_back('<'); i = lt + 1;
+    }
+    return out;
+}
+static size_t count_tags(const string& s, const char* tag, const char* must_contain = nullptr) {
+    size_t c = 0, p = 0;
+    while ((p = s.find('<', p)) != string::npos) {
+        if (tag_at(s, p, tag)) {
+            if (!must_contain) c++;
+            else { size_t e = s.find('>', p); string t = lower(s.substr(p, e == string::npos ? 0 : e - p)); if (t.find(must_contain) != string::npos) c++; }
+        }
+        p++;
+    }
+    return c;
+}
 static CURL* g_curl = nullptr;   // one reused handle (worker thread only): keeps connections and the cookie jar alive
 static bool g_insecure = false;
 
@@ -254,11 +368,17 @@ static size_t wcb(char* p, size_t s, size_t n, void* u) {
     b->d.append(p, k);
     return k;
 }
-static int progcb(void* u, curl_off_t, curl_off_t, curl_off_t, curl_off_t) {
-    return g_gen.load() != *(int*)u ? 1 : 0;
+static int progcb(void* u, curl_off_t dltotal, curl_off_t dlnow, curl_off_t, curl_off_t) {
+    ProgCtx* p = (ProgCtx*)u;
+    if (g_gen.load() != p->gen) return 1;
+    long long d = g_deadline_ms.load();
+    if (d && now_ms() > d) return 1;
+    if (p->report)   // the page itself: 2..20 %
+        set_pct(2 + (int)(dltotal > 0 ? 18.0 * dlnow / dltotal : 16.0 * dlnow / (dlnow + 300000.0)));
+    return 0;
 }
 static bool http_get(const string& url, string& out, string* final_url, string* ctype, size_t cap, int timeout,
-                     int gen, string* err = nullptr, const string* post = nullptr, const string* post_ct = nullptr, long* status_out = nullptr) {
+                     int gen, string* err = nullptr, const string* post = nullptr, const string* post_ct = nullptr, long* status_out = nullptr, const char* accept = nullptr) {
     if (!g_curl) g_curl = curl_easy_init();
     CURL* c = g_curl;
     if (!c) return false;
@@ -277,7 +397,8 @@ static bool http_get(const string& url, string& out, string* final_url, string* 
     curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, wcb);
     curl_easy_setopt(c, CURLOPT_WRITEDATA, &b);
     curl_easy_setopt(c, CURLOPT_XFERINFOFUNCTION, progcb);
-    curl_easy_setopt(c, CURLOPT_XFERINFODATA, &gen);
+    ProgCtx pc{gen, final_url != nullptr};
+    curl_easy_setopt(c, CURLOPT_XFERINFODATA, &pc);
     curl_easy_setopt(c, CURLOPT_NOPROGRESS, 0L);
     if (!g_cainfo.empty()) curl_easy_setopt(c, CURLOPT_CAINFO, g_cainfo.c_str());
     if (g_insecure) { curl_easy_setopt(c, CURLOPT_SSL_VERIFYPEER, 0L); curl_easy_setopt(c, CURLOPT_SSL_VERIFYHOST, 0L); }
@@ -289,6 +410,7 @@ static bool http_get(const string& url, string& out, string* final_url, string* 
     }
     struct curl_slist* hl = nullptr;
     if (!g_set.images || !g_set.css) hl = curl_slist_append(hl, "Save-Data: on");
+    if (accept) hl = curl_slist_append(hl, (string("Accept: ") + accept).c_str());
     if (post && post_ct && !post_ct->empty()) {
         hl = curl_slist_append(hl, ("Content-Type: " + *post_ct).c_str());
     }
@@ -331,11 +453,13 @@ struct Img { int w = 0, h = 0, ow = 0, oh = 0; vector<uint32_t> px; };  // w,h s
 
 static std::shared_ptr<Img> decode_image(const string& data) {
     int w, h, n;
+    if (!stbi_info_from_memory((const unsigned char*)data.data(), (int)data.size(), &w, &h, &n)) return nullptr;
+    if (w <= 0 || h <= 0 || (long long)w * h > 6000000LL) return nullptr;   // refuse huge images: decoding one can need 50+ MB
     unsigned char* p = stbi_load_from_memory((const unsigned char*)data.data(), (int)data.size(), &w, &h, &n, 4);
     if (!p) return nullptr;
     auto im = std::make_shared<Img>();
     im->ow = w; im->oh = h;
-    int f = std::max((w + 1199) / 1200, (h + 1199) / 1200);
+    int f = std::max((w + 999) / 1000, (h + 999) / 1000);
     if (f < 1) f = 1;
     im->w = w / f; im->h = h / f;
     if (im->w < 1) im->w = 1;
@@ -365,6 +489,7 @@ static std::mutex g_status_mx;
 static string g_status;
 static void set_status(const string& s) { std::lock_guard<std::mutex> lk(g_status_mx); g_status = s; }
 static string get_status() { std::lock_guard<std::mutex> lk(g_status_mx); return g_status; }
+static string loading_text() { string d = get_status(); return "Loading " + std::to_string(g_pct.load()) + "%" + (d.empty() ? "" : "  -  " + d); }
 
 // An <a> element that can report where its (possibly multi-line) boxes ended up after layout.
 #include <litehtml/render_item.h>
@@ -432,29 +557,53 @@ public:
     int job_gen = 0;
     std::chrono::steady_clock::time_point img_deadline;
     int img_count = 0;
+    int css_total = 0, css_done = 0, img_total = 0, img_done = 0, css_files = 0, css_skipped = 0;
+    size_t job_css_bytes = 0, job_img_bytes = 0;
+    static constexpr int CSS_MAX_FILES = 16, IMG_MAX = 40;
+    static constexpr size_t CSS_MAX_BYTES = 600 * 1024, IMG_MAX_BYTES = 24u << 20;
     std::vector<Rect> clips;
+    void reset_job_counts() { css_total = css_done = img_total = img_done = css_files = css_skipped = 0; job_css_bytes = job_img_bytes = 0; img_count = 0; }
+    void progress_update() {   // 20..80 % while styles and images arrive
+        int tot = css_total + img_total, done = css_done + img_done;
+        if (tot <= 0) return;
+        set_pct(std::min(80, 20 + (int)(60.0 * std::min(done, tot) / tot)));
+        string d;
+        if (css_total) d += "styles " + std::to_string(std::min(css_done, css_total)) + "/" + std::to_string(css_total);
+        if (img_total) { if (!d.empty()) d += ", "; d += "images " + std::to_string(std::min(img_done, img_total)) + "/" + std::to_string(img_total); }
+        set_status(d);
+    }
+    void drop_caches() { std::lock_guard<std::mutex> lk(img_mx); images.clear(); img_bytes = 0; css_cache.clear(); css_bytes = 0; }
 
     string& base_for_thread() { return tl_worker ? load_base : disp_base; }
     string key_for(const char* src, const char* baseurl) {
         string base = (baseurl && *baseurl) ? string(baseurl) : base_for_thread();
         return resolve_url(base, src ? src : "");
     }
+    static bool unsupported_image_url(const string& key) {   // stb_image can't read these: don't spend time or data fetching them
+        string p = key; size_t q = p.find_first_of("?#"); if (q != string::npos) p.erase(q);
+        size_t d = p.find_last_of('.'); if (d == string::npos) return false;
+        string e = lower(p.substr(d));
+        return e == ".svg" || e == ".svgz" || e == ".webp" || e == ".avif" || e == ".ico" || e == ".heic";
+    }
     void ensure_image(const string& key) {
         {
             std::lock_guard<std::mutex> lk(img_mx);
             if (images.count(key)) return;
         }
-        if (!images_enabled || !tl_worker) return;
-        if (img_count >= 80 || std::chrono::steady_clock::now() > img_deadline) return;
+        if (!images_enabled || !tl_worker || g_in_probe) return;
+        guard_check();
+        auto done = [&]() { img_done++; progress_update(); };
+        if (img_count >= IMG_MAX || std::chrono::steady_clock::now() > img_deadline || job_img_bytes >= IMG_MAX_BYTES) { done(); return; }
+        if (unsupported_image_url(key)) { std::lock_guard<std::mutex> lk(img_mx); images[key] = nullptr; done(); return; }
         img_count++;
-        set_status("Images: " + std::to_string(img_count));
         string data;
         std::shared_ptr<Img> im;
-        if (http_get(key, data, nullptr, nullptr, 4u << 20, 10, job_gen)) im = decode_image(data);
+        if (http_get(key, data, nullptr, nullptr, 3u << 20, 10, job_gen, nullptr, nullptr, nullptr, nullptr, "image/png,image/jpeg,image/gif,image/bmp;q=0.9,*/*;q=0.1")) im = decode_image(data);
         std::lock_guard<std::mutex> lk(img_mx);
-        if (img_bytes > (40u << 20)) { images.clear(); img_bytes = 0; }
-        if (im) img_bytes += im->px.size() * 4;
+        if (img_bytes > (32u << 20)) { images.clear(); img_bytes = 0; }
+        if (im) { img_bytes += im->px.size() * 4; job_img_bytes += im->px.size() * 4; }
         images[key] = im;
+        done();
     }
     std::shared_ptr<Img> find_image(const string& key) {
         if (!images_enabled) return nullptr;
@@ -480,7 +629,7 @@ public:
         return (litehtml::uint_ptr)f;
     }
     void delete_font(litehtml::uint_ptr h) override { delete (Font*)h; }
-    int text_width(const char* text, litehtml::uint_ptr h) override { return (int)ceilf(text_w((Font*)h, text)); }
+    int text_width(const char* text, litehtml::uint_ptr h) override { guard_tick(); return (int)ceilf(text_w((Font*)h, text)); }
     void draw_text(litehtml::uint_ptr, const char* text, litehtml::uint_ptr h, litehtml::web_color color,
                    const litehtml::position& pos) override {
         Font* f = (Font*)h;
@@ -570,24 +719,38 @@ public:
         else if (tt == litehtml::text_transform_lowercase) for (auto& c : t) c = (char)tolower((unsigned char)c);
         else if (tt == litehtml::text_transform_capitalize) { bool st = true; for (auto& c : t) { if (st) c = (char)toupper((unsigned char)c); st = (c == ' '); } }
     }
-    void import_css(litehtml::string& text, const litehtml::string& url, litehtml::string& baseurl) override {
-        if (!css_enabled) return;
-        string full = resolve_url(baseurl.empty() ? base_for_thread() : baseurl, url);
+    // Fetch (or take from the cache) one stylesheet. Counts against the per-page style budget only when it hits the network.
+    bool load_css(const string& full, string& text) {
         {
             std::lock_guard<std::mutex> lk(img_mx);
             auto it = css_cache.find(full);
-            if (it != css_cache.end()) { text = it->second; baseurl = full; return; }
+            if (it != css_cache.end()) { text = it->second; return true; }
         }
-        if (!tl_worker) return;
+        if (!tl_worker || g_in_probe) return false;
+        guard_check();
+        if (css_files >= CSS_MAX_FILES || job_css_bytes >= CSS_MAX_BYTES) { css_skipped++; css_done++; progress_update(); return false; }   // style budget used up
         string data;
-        if (!http_get(full, data, nullptr, nullptr, 1536u << 10, 10, job_gen)) return;
+        bool ok = http_get(full, data, nullptr, nullptr, 1024u << 10, 10, job_gen);
+        css_done++; progress_update();
+        if (!ok) return false;
+        if (g_set.safe_layout) data = defang_layout(data);
+        css_files++; job_css_bytes += data.size();
         {
             std::lock_guard<std::mutex> lk(img_mx);
             if (css_bytes > (8u << 20)) { css_cache.clear(); css_bytes = 0; }
             css_cache[full] = data; css_bytes += data.size();
         }
-        text = data; baseurl = full;
+        text = data;
+        return true;
     }
+    void import_css(litehtml::string& text, const litehtml::string& url, litehtml::string& baseurl) override {
+        if (!css_enabled) return;
+        string full = resolve_url(baseurl.empty() ? base_for_thread() : baseurl, url);
+        string data;
+        if (load_css(full, data)) { text = data; baseurl = full; }
+    }
+    void lock_all() { img_mx.lock(); }      // taken around fork() so the child never inherits a lock held by another thread
+    void unlock_all() { img_mx.unlock(); }
     void set_clip(const litehtml::position& p, const litehtml::border_radiuses&) override {
         clips.push_back(FB.clip);
         FB.clip = isect(FB.clip, {p.x, p.y, p.width, p.height});
@@ -629,13 +792,16 @@ static void load_settings() {
         else if (key == "orient") g_set.book_cw = v == "cw";
         else if (key == "maxkb") g_set.maxkb = std::max(100, atoi(v.c_str()));
         else if (key == "zoom") g_set.zoom = std::max(50, std::min(300, atoi(v.c_str())));
+        else if (key == "safe") g_set.safe_layout = v != "0";
+        else if (key == "probe") g_set.probe = v != "0";
+        else if (key == "timeout") g_set.timeout_s = std::max(5, std::min(600, atoi(v.c_str())));
     }
     fclose(f);
 }
 static void save_settings() {
     FILE* f = fopen((g_dir + "/settings.txt").c_str(), "w");
     if (!f) return;
-    fprintf(f, "images=%d\ncss=%d\ncookies=%d\norient=%s\nmaxkb=%d\nzoom=%d\n", g_set.images, g_set.css, g_set.cookies, g_set.book_cw ? "cw" : "ccw", g_set.maxkb, g_set.zoom);
+    fprintf(f, "images=%d\ncss=%d\ncookies=%d\norient=%s\nmaxkb=%d\nzoom=%d\nsafe=%d\nprobe=%d\ntimeout=%d\n", g_set.images, g_set.css, g_set.cookies, g_set.book_cw ? "cw" : "ccw", g_set.maxkb, g_set.zoom, g_set.safe_layout, g_set.probe, g_set.timeout_s);
     fclose(f);
 }
 static void apply_settings() {
@@ -727,7 +893,7 @@ static string home_html() {
     for (auto& b : bm)
         h += "<p><a href=\"" + html_escape(b.url) + "\">" + html_escape(b.title.empty() ? b.url : b.title) + "</a> &nbsp; "
              "<a href=\"about:remove?u=" + urlencode(b.url) + "\" style=\"color:#999;font-size:smaller\">remove</a></p>";
-    h += "<p style=\"margin-top:28px\"><a href=\"about:settings\">Settings</a> &nbsp;&nbsp; <a href=\"about:help\">Help</a></p>";
+    h += "<p style=\"margin-top:28px\"><a href=\"about:help\">Help</a></p>";
     return page_wrap(h);
 }
 static string help_html() {
@@ -751,6 +917,9 @@ static string settings_html() {
     h += "<p>Page size limit: <b>" + (g_set.maxkb >= 1024 ? std::to_string(g_set.maxkb / 1024) + " MB" : std::to_string(g_set.maxkb) + " KB") + "</b> &nbsp; "
          "<a href=\"about:set?maxkb=300\">300 KB</a> &nbsp; <a href=\"about:set?maxkb=1024\">1 MB</a> &nbsp; <a href=\"about:set?maxkb=8192\">8 MB</a></p>";
     h += "<p><a href=\"about:set?light=1\">Light mode</a> (images and styles off, 300 KB limit) &nbsp;&nbsp; <a href=\"about:set?light=0\">Normal mode</a></p>";
+    h += "<p>Give up on a page after: <b>" + std::to_string(g_set.timeout_s) + " s</b> &nbsp; <a href=\"about:set?timeout=30\">30 s</a> &nbsp; <a href=\"about:set?timeout=60\">60 s</a> &nbsp; <a href=\"about:set?timeout=120\">2 min</a></p>";
+    h += "<p>Simplify page layout (flex and grid become plain blocks): " + onoff(g_set.safe_layout, "safe") + " <br><small>Keeps big sites from freezing the browser. Turn it off only to experiment.</small></p>";
+    h += "<p>Test big pages first (stops a page that would freeze or run out of memory): " + onoff(g_set.probe, "probe") + "</p>";
     h += "<p>Downloaded this session: <b>" + fmt_bytes(g_bytes_total.load()) + "</b></p>";
     h += "<h3>Reading</h3><p>Zoom: <b>" + std::to_string(g_set.zoom) + "%</b> &nbsp; <a href=\"about:set?zoom=100\">reset to 100%</a> (change it with Zoom- / Zoom+)</p>";
     h += string("<p>Book mode: device turned <b>") + (g_set.book_cw ? "clockwise" : "counter-clockwise") + "</b> &nbsp; "
@@ -761,6 +930,86 @@ static string settings_html() {
 }
 static string error_page(const string& url, const string& msg) {
     return page_wrap("<h2>Can't open this page</h2><p>" + html_escape(url) + "</p><p><b>" + html_escape(msg) + "</b></p>");
+}
+
+static string attr_value(const string& tag, const char* name) {   // href="..." out of a "<link ...>" tag text
+    string lt = lower(tag), key = string(name);
+    size_t p = 0;
+    while ((p = lt.find(key, p)) != string::npos) {
+        bool boundary = p > 0 && isspace((unsigned char)lt[p - 1]);
+        size_t k = p + key.size();
+        while (k < lt.size() && isspace((unsigned char)lt[k])) k++;
+        if (boundary && k < lt.size() && lt[k] == '=') {
+            k++;
+            while (k < tag.size() && isspace((unsigned char)tag[k])) k++;
+            if (k >= tag.size()) return "";
+            char q = tag[k];
+            size_t e;
+            if (q == '"' || q == '\'') { k++; e = tag.find(q, k); } else { e = k; while (e < tag.size() && !isspace((unsigned char)tag[e])) e++; }
+            string v = tag.substr(k, e == string::npos ? string::npos : e - k), out; size_t i = 0;
+            while (i < v.size()) { if (v.compare(i, 5, "&amp;") == 0) { out += '&'; i += 5; } else out += v[i++]; }
+            return out;
+        }
+        p = k;
+    }
+    return "";
+}
+static void prefetch_css(const string& html, const string& base) {   // get the page's stylesheets into the cache before layout, so layout itself does no network
+    if (!g_set.css) return;
+    size_t p = 0;
+    while ((p = html.find('<', p)) != string::npos) {
+        if (tag_at(html, p, "link")) {
+            size_t e = html.find('>', p);
+            if (e == string::npos) break;
+            string tag = html.substr(p, e - p), lt = lower(tag);
+            if (lt.find("stylesheet") != string::npos && lt.find("media=\"print\"") == string::npos) {
+                string href = attr_value(tag, "href");
+                string text;
+                if (!href.empty()) g_cont.load_css(resolve_url(base, href), text);
+            }
+            p = e;
+        }
+        p++;
+    }
+}
+// Lay the page out in a throwaway child process first. If that hangs or eats memory, kill it and report an error instead of freezing the device.
+// returns 0 ok, 1 too slow, 2 too much memory, 3 failed, -1 superseded
+static int probe_layout(const string& html, const string& master, int pw, double cpu_s) {
+    std::mutex& gc = GCmx;
+    g_cont.lock_all(); gc.lock(); g_status_mx.lock();
+    pid_t pid = fork();
+    if (pid == 0) {   // child
+        g_status_mx.unlock(); gc.unlock(); g_cont.unlock_all();
+        g_in_probe = true;
+        struct rlimit rl; rl.rlim_cur = (rlim_t)std::max(5.0, cpu_s) + 1; rl.rlim_max = rl.rlim_cur + 2; setrlimit(RLIMIT_CPU, &rl);
+        try {
+            auto d = litehtml::document::createFromString(html.c_str(), &g_cont, master.c_str());
+            if (d) d->render(pw);
+        } catch (JobAbort& a) { _exit(a.kind == "memory" ? 2 : 1); }
+        catch (std::bad_alloc&) { _exit(2); }
+        catch (...) { _exit(3); }
+        _exit(0);
+    }
+    g_status_mx.unlock(); gc.unlock(); g_cont.unlock_all();
+    if (pid < 0) return 0;   // cannot fork here: skip the check rather than refuse the page
+    for (;;) {
+        int st = 0;
+        pid_t r = waitpid(pid, &st, WNOHANG);
+        if (r == pid) {
+            if (WIFEXITED(st)) { int c = WEXITSTATUS(st); return c == 0 ? 0 : (c == 1 ? 1 : (c == 2 ? 2 : 3)); }
+            if (WIFSIGNALED(st)) return (WTERMSIG(st) == SIGXCPU || WTERMSIG(st) == SIGKILL) ? 1 : 3;
+            return 3;
+        }
+        int bad = 0;
+        if (g_job_gen.load() != g_gen.load()) bad = -1;
+        else { long long d = g_deadline_ms.load(); if (d && now_ms() > d) bad = 1; }
+        if (!bad) {
+            char path[64]; snprintf(path, sizeof path, "/proc/%d/statm", (int)pid);
+            if (FILE* f = fopen(path, "r")) { long a = 0, b = 0; if (fscanf(f, "%ld %ld", &a, &b) == 2 && (size_t)b * (size_t)(sysconf(_SC_PAGESIZE) / 1024) > g_mem_soft_kb) bad = 2; fclose(f); }
+        }
+        if (bad) { kill(pid, SIGKILL); waitpid(pid, &st, 0); return bad; }
+        usleep(20000);
+    }
 }
 
 // Form controls are sized in px from the current zoom (1em = 16 css px * zoom scale), so they grow with the text.
@@ -782,22 +1031,29 @@ static string master_css_for(double S) {
 }
 static void run_job(const Job& j) {
     g_cont.job_gen = j.gen;
+    g_job_gen = j.gen;
     g_job_bytes = 0;
-    g_cont.img_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
-    g_cont.img_count = 0;
+    g_pct = 1;
+    g_cont.reset_job_counts();
+    g_cont.img_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(std::max(10, g_set.timeout_s * 2 / 3));
+    long long t_start = now_ms();
+    g_deadline_ms = t_start + (long long)std::max(5, g_set.timeout_s) * 1000;
+    struct DeadlineClear { ~DeadlineClear() { g_deadline_ms = 0; } } deadline_clear;
     string html, final_url = j.url, ctype, info;
     if (j.reuse) { html = j.html; final_url = j.final_url; }
     else if (j.url == "about:home") { html = home_html(); final_url = "about:home"; }
     else if (j.url == "about:settings") { html = settings_html(); final_url = "about:settings"; }
     else if (j.url == "about:help") { html = help_html(); final_url = "about:help"; }
+    else if (j.url == "about:error") { html = j.html; final_url = "about:error"; }
     else {
-        set_status("Loading...");
+        set_pct(2); set_status("Connecting...");
         string err, body;
         long status = 0;
         bool vs = j.url.rfind("view-source:", 0) == 0;
         string fetch_url = vs ? j.url.substr(12) : j.url;
         if (!http_get(fetch_url, body, &final_url, &ctype, (size_t)std::max(100, g_set.maxkb) * 1024, 25, j.gen, &err, j.post.body.empty() ? nullptr : &j.post.body, j.post.ct.empty() ? nullptr : &j.post.ct, &status)) {
             if (g_gen.load() != j.gen) return;
+            { long long d = g_deadline_ms.load(); if (d && now_ms() > d) throw JobAbort{"time"}; }
             info = status ? "HTTP " + std::to_string(status) : "no response";
             if (!body.empty() && err.rfind("HTTP", 0) == 0 && !vs) {   // show the server's own error page, with a banner
                 html = "<div style=\"background:#fde8e8;color:#900;padding:8px;margin:6px;font-family:sans-serif\"><b>" + html_escape(err) +
@@ -825,13 +1081,44 @@ static void run_job(const Job& j) {
         }
     }
     if (g_gen.load() != j.gen) return;
-    set_status("Laying out...");
+    if (!j.reuse && final_url.rfind("about:", 0) != 0 && final_url.rfind("view-source:", 0) != 0) {
+        size_t before = html.size();
+        html = strip_bloat(html);                          // scripts + inline SVG: megabytes the page can't use
+        if (g_set.safe_layout) html = defang_layout(html);  // inline <style> / style="" too
+        DBG("html %zu -> %zu bytes after clean-up", before, html.size());
+        g_cont.css_total = g_set.css ? (int)std::min<size_t>(count_tags(html, "link", "stylesheet"), Container::CSS_MAX_FILES) : 0;
+        g_cont.img_total = g_set.images ? (int)std::min<size_t>(count_tags(html, "img"), Container::IMG_MAX) : 0;
+    }
+    guard_check();
+    set_pct(20);
+    g_cont.progress_update();
+    if (g_cont.css_total + g_cont.img_total == 0) set_status("Reading the page...");
     g_cont.font_px = 16; g_cont.scale = j.scale; g_cont.force_serif = j.book; g_cont.pw = j.pw; g_cont.ph = j.ph;
     g_cont.load_base = final_url; g_cont.load_title.clear();
     string master = master_css_for(j.scale);
+    if (!j.reuse && final_url.rfind("about:", 0) != 0 && final_url.rfind("view-source:", 0) != 0) prefetch_css(html, final_url);
+    guard_check();
+    {   // big or risky pages get a trial layout in a child process first
+        size_t lts = (size_t)std::count(html.begin(), html.end(), '<');
+        bool heavy = html.size() > 80 * 1024 || g_cont.job_css_bytes > 100 * 1024 || lts > 3000 || !g_set.safe_layout;
+        if (heavy && g_set.probe && final_url.rfind("about:", 0) != 0) {
+            set_status("Checking that the page is safe to lay out..."); set_pct(82);
+            long long left = g_deadline_ms.load() - now_ms();
+            int rc = probe_layout(html, master, j.pw, std::max(5LL, left / 1000));
+            DBG("probe result %d", rc);
+            if (rc == -1) return;
+            if (rc == 1) throw JobAbort{"time"};
+            if (rc == 2) throw JobAbort{"memory"};
+            if (rc == 3) throw JobAbort{"layout"};
+        }
+    }
+    set_status("Laying out the page...");
+    set_pct(85);
     auto doc = litehtml::document::createFromString(html.c_str(), &g_cont, master.c_str());
     if (!doc) return;
+    guard_check();
     doc->render(j.pw);
+    set_pct(95);
     bool empty_page = false;
     {   // blank-page diagnosis: no visible text at all usually means "needs JavaScript" or a block page
         string all; doc->root()->get_text(all);
@@ -849,7 +1136,11 @@ static void run_job(const Job& j) {
     Result r;
     r.gen = j.gen; r.doc = doc; r.html = html; r.final_url = final_url; r.title = g_cont.load_title; r.base = g_cont.load_base;
     r.width = doc->width(); r.height = doc->height();
-    if (!j.reuse && info.rfind("HTTP", 0) == 0 && info.find("(source)") == string::npos) info += " - " + fmt_bytes(g_job_bytes.load()) + " transferred";
+    if (!j.reuse && info.rfind("HTTP", 0) == 0 && info.find("(source)") == string::npos) {
+        char tb[48]; snprintf(tb, sizeof tb, " - %.1f s", (now_ms() - t_start) / 1000.0);
+        info += " - " + fmt_bytes(g_job_bytes.load()) + " transferred" + tb;
+        if (g_cont.css_skipped > 0) info += " - " + std::to_string(g_cont.css_skipped) + " stylesheets skipped (style budget)";
+    }
     r.info = info; r.reuse = j.reuse;
     if (empty_page) r.info += (r.info.empty() ? "" : " - ") + string("page is empty");
     try {
@@ -950,8 +1241,19 @@ static void run_job(const Job& j) {
     std::lock_guard<std::mutex> lk(g_jobmx);
     g_res = std::move(r);
 }
+static void fail_job(const Job& j, const string& title, const string& msg) {
+    g_deadline_ms = 0;
+    g_cont.drop_caches();
+    Job e; e.gen = j.gen; e.url = "about:error"; e.scale = j.scale; e.pw = j.pw; e.ph = j.ph; e.book = j.book;
+    e.html = page_wrap("<h2>" + html_escape(title) + "</h2><p>" + html_escape(j.url) + "</p><p>" + msg +
+                       "</p><p><a href=\"about:settings\">Open Settings</a> &nbsp;&nbsp; <a href=\"about:home\">Home</a></p>");
+    g_guard_off = true;
+    try { run_job(e); } catch (...) { LOG("could not even show the error page"); }
+    g_guard_off = false;
+}
 static void worker_main() {
     tl_worker = true;
+    setpriority(PRIO_PROCESS, (id_t)syscall(SYS_gettid), 8);   // page loading must never starve the UI or the rest of the system
     for (;;) {
         Job j;
         {
@@ -960,7 +1262,17 @@ static void worker_main() {
             if (g_quit) return;
             j = g_job; g_has_job = false;
         }
-        try { run_job(j); } catch (...) { LOG("job crashed"); }
+        try { run_job(j); }
+        catch (JobAbort& a) {
+            if (a.kind == "time") { LOG("job stopped: time limit"); fail_job(j, "Stopped: this page took too long", "It was still loading after " + std::to_string(g_set.timeout_s) +
+                " seconds, so I stopped it. You can give slow pages more time in Settings, or load less: turn off images or styles (or use Light mode)."); }
+            else if (a.kind == "layout") { LOG("job stopped: layout check failed"); fail_job(j, "Stopped: this page can't be laid out safely", "The trial layout of this page crashed, so I did not run it for real. Try Light mode in Settings, or a text version of the site."); }
+            else if (a.kind == "memory") { LOG("job stopped: memory"); fail_job(j, "Stopped: this page needs too much memory", "Loading it would have used more memory than is safe on this device, "
+                "so I stopped before it could freeze the system. Try Light mode in Settings, or a text version of the site."); }
+        }
+        catch (std::bad_alloc&) { LOG("job stopped: bad_alloc"); fail_job(j, "Stopped: out of memory", "This page needed more memory than the device can spare. Try Light mode in Settings, or a text version of the site."); }
+        catch (std::exception& e) { LOG("job failed: %s", e.what()); fail_job(j, "Could not load this page", html_escape(e.what())); }
+        catch (...) { LOG("job crashed"); fail_job(j, "Could not load this page", "An unexpected error stopped the page loading."); }
     }
 }
 static void post_job(const Job& j) {
@@ -1076,7 +1388,8 @@ static void handle_about_action(const string& url) {
     }
     if (url.rfind("about:set?", 0) == 0) {
         auto b = [&](const char* k, bool& v) { string x = query_get(url, k); if (!x.empty()) v = x != "0"; };
-        b("images", g_set.images); b("css", g_set.css); b("cookies", g_set.cookies);
+        b("images", g_set.images); b("css", g_set.css); b("cookies", g_set.cookies); b("safe", g_set.safe_layout); b("probe", g_set.probe);
+        string tm = query_get(url, "timeout"); if (!tm.empty()) g_set.timeout_s = std::max(5, std::min(600, atoi(tm.c_str())));
         string o = query_get(url, "orient"); if (!o.empty()) g_set.book_cw = (o == "cw");
         string mk = query_get(url, "maxkb"); if (!mk.empty()) g_set.maxkb = std::max(100, atoi(mk.c_str()));
         string z = query_get(url, "zoom"); if (!z.empty()) { int p = atoi(z.c_str()); g_set.zoom = 0; zoom_to(p); }
@@ -1109,6 +1422,7 @@ static void zoom_to(int pct) {
     pct = std::max(50, std::min(300, pct));
     if (pct == g_set.zoom) return;
     g_set.zoom = pct;
+    TLOG("zoom %d", pct);
     font_px = (int)lround(16 * zoom_scale());
     save_settings();
     if (doc) { pending_scroll = scroll_y; start_load(cur_final, true); }
@@ -1197,7 +1511,7 @@ static Rect ovR;
 struct Btn { Rect r; string label; int id; };
 static vector<Btn> btns, tbtns, bbtns;   // bbtns: book-mode toolbar, in the rotated page's own coordinates
 static Rect addrR, statusR, kbR;
-enum { B_BACK, B_FWD, B_RELOAD, B_HOME, B_MARK, B_ZM, B_ZP, B_SWAP, B_QUIT, B_WIDE, B_KEYS, B_BOOK, B_FLIP, B_BSWAP };
+enum { B_BACK, B_FWD, B_RELOAD, B_HOME, B_MARK, B_ZM, B_ZP, B_SWAP, B_QUIT, B_WIDE, B_KEYS, B_BOOK, B_FLIP, B_BSWAP, B_SETTINGS };
 static Rect physTouch, physOther, pageArea, barR;   // physical panels; page area; touch-mode toolbar
 static bool span_mode = false;                      // touch mode + page spans both screens (no keyboard)
 static bool touch_mode = false;
@@ -1248,8 +1562,8 @@ static void layout_ui() {
     int bh = (int)(46 * U);
     btns.clear();
     struct { const char* l; int id; } bd[] = {{"Back", B_BACK}, {"Fwd", B_FWD}, {"Reload", B_RELOAD}, {"Home", B_HOME}, {"Mark", B_MARK},
-                                              {"Zoom-", B_ZM}, {"Zoom+", B_ZP}, {"Swap", B_SWAP}, {"Book", B_BOOK}, {"Quit", B_QUIT}};
-    int n = 10, bw = (PW - 2 * m - g * (n - 1)) / n;
+                                              {"Zoom-", B_ZM}, {"Zoom+", B_ZP}, {"Swap", B_SWAP}, {"Book", B_BOOK}, {"Settings", B_SETTINGS}, {"Quit", B_QUIT}};
+    int n = 11, bw = (PW - 2 * m - g * (n - 1)) / n;
     for (int i = 0; i < n; i++) btns.push_back({Rect{botP.x + m + i * (bw + g), botP.y + y, bw, bh}, bd[i].l, bd[i].id});
     y += bh + g;
     statusR = {botP.x + m, botP.y + y, PW - 2 * m, (int)(28 * U)}; y += statusR.h + g;
@@ -1288,6 +1602,7 @@ static void book_next() {
     int e0 = book_break(scroll_y), e1 = book_break(e0);
     if (e1 >= page_h) { say("End of page"); return; }
     g_bstack.push_back(scroll_y); scroll_y = e1; focus_link = -1; top_dirty = true;
+    TLOG("book spread %d", scroll_y);
 }
 static int snap_line(int y) {   // move y up to the top of the text line / image it falls in (so a page never starts mid-line)
     int Ht = bgeo().Ht, best = y;
@@ -1304,6 +1619,7 @@ static void book_prev() {
     else if (scroll_y > 0) scroll_y = scroll_y > 2 * bgeo().Ht ? snap_line(scroll_y - 2 * bgeo().Ht) : 0;   // after free scrolling: back about one spread
     else { say("Start of page"); return; }
     focus_link = -1; top_dirty = true;
+    TLOG("book spread %d", scroll_y);
 }
 static void collect_items() {   // dry run of the page drawing that records where every text line / image is
     g_items.clear();
@@ -1329,8 +1645,8 @@ static void layout_toolbar() {
     if (!touch_mode) return;
     int g = std::max(2, (int)(5 * U)), m = (int)(6 * U);
     struct { const char* l; int id; } d[] = {{"Back", B_BACK}, {"Fwd", B_FWD}, {"Reload", B_RELOAD}, {"Home", B_HOME}, {"Mark", B_MARK},
-                                             {"Zoom-", B_ZM}, {"Zoom+", B_ZP}, {span_mode ? "Split" : "Wide", B_WIDE}, {"Book", B_BOOK}, {"Keys", B_KEYS}};
-    int n = 10, bw = (barR.w - 2 * m - g * (n - 1)) / n;
+                                             {"Zoom-", B_ZM}, {"Zoom+", B_ZP}, {span_mode ? "Split" : "Wide", B_WIDE}, {"Book", B_BOOK}, {"Settings", B_SETTINGS}, {"Keys", B_KEYS}};
+    int n = 11, bw = (barR.w - 2 * m - g * (n - 1)) / n;
     for (int i = 0; i < n; i++) tbtns.push_back({Rect{barR.x + m + i * (bw + g), barR.y + m, bw, barR.h - 2 * m}, d[i].l, d[i].id});
 }
 // mode 0: page on top screen, keyboard on touchscreen.  1: page on touchscreen (tap/drag), keyboard on the other screen.
@@ -1557,6 +1873,7 @@ static void open_chooser_file(int fi) {
 static void chooser_pick(int i) {
     if (!chooser_on || i < 0 || i >= (int)citems.size() || chooser_field < 0 || chooser_field >= (int)g_fields.size()) return;
     Field& f = g_fields[chooser_field];
+    TLOG("chooser pick %d", i);
     if (!chooser_files) { f.sel = i; f.value = f.opts[i].first; close_chooser(); return; }
     const Choice c = citems[i];
     if (c.kind == 2) {
@@ -1603,8 +1920,9 @@ static void press_button(int id) {
         case B_WIDE: set_mode(span_mode ? 1 : 2); break;
         case B_KEYS: set_mode(0); break;
         case B_BOOK: set_mode(3); break;
-        case B_BSWAP: g_book_swap = !g_book_swap; top_dirty = true; say("Pages swapped between the screens"); break;
-        case B_FLIP: g_set.book_cw = !g_set.book_cw; save_settings(); top_dirty = true; break;
+        case B_SETTINGS: navigate("about:settings"); break;
+        case B_BSWAP: g_book_swap = !g_book_swap; TLOG("book swap %d", (int)g_book_swap); top_dirty = true; say("Pages swapped between the screens"); break;
+        case B_FLIP: g_set.book_cw = !g_set.book_cw; TLOG("book flip %d", (int)g_set.book_cw); save_settings(); top_dirty = true; break;
     }
     bot_dirty = true;
 }
@@ -1616,6 +1934,7 @@ static int g_press_key = -1, g_press_btn = -1;
 static void draw_label_center(const Rect& r, const string& s, int px, uint32_t c, bool bold = false) {
     Font* f = ui_font(px, bold);
     int w = (int)text_w(f, s.c_str());
+    while (w > r.w - 6 && px > 10) { px--; f = ui_font(px, bold); w = (int)text_w(f, s.c_str()); }   // long labels shrink to fit their button
     draw_str(f, s.c_str(), r.x + (r.w - w) / 2, r.y + (r.h + f->xh) / 2, c);
 }
 static void draw_keys(const vector<KeyRect>& ks) {
@@ -1764,11 +2083,12 @@ static void draw_bottom() {
         draw_label_center(b.r, b.label, (int)(22 * U), C_TXT);
     }
     // status row
-    string st = (SDL_GetTicks() < msg_until && !msg.empty()) ? msg : (loading ? get_status() : cur_title + (cur_info.empty() ? "" : "   [" + cur_info + "]"));
+    string st = (SDL_GetTicks() < msg_until && !msg.empty()) ? msg : (loading ? loading_text() : cur_title + (cur_info.empty() ? "" : "   [" + cur_info + "]"));
     if (field_active >= 0 && !loading && !(SDL_GetTicks() < msg_until && !msg.empty())) st = "Typing in: " + field_label();
     Font* sf = ui_font((int)(20 * U));
     FB.clip = isect(botP, statusR);
     draw_str(sf, st.c_str(), statusR.x + 4, statusR.y + (statusR.h + sf->xh) / 2, loading ? 0xf5c542 : 0x9aa4b5);
+    if (loading) fill_rect({statusR.x, statusR.y + statusR.h - 3, statusR.w * g_pct.load() / 100, 3}, 0xf5c542);
     FB.clip = botP;
     // keyboard
     if (!touch_mode) { if (chooser_on) draw_chooser(chooser_rect()); else draw_keys(keys); }
@@ -1847,7 +2167,8 @@ static void draw_book() {
             string pct = std::to_string(page_h > 0 ? (int)((int64_t)ys[k] * 100 / page_h) : 0) + "%";
             int pw = (int)text_w(f, pct.c_str());
             FB.clip = Rect{g.M, B.y, g.PWv - 2 * g.M - pw - 16, B.h};
-            draw_str(f, cur_title.c_str(), g.M, B.y + (B.h + f->xh) / 2, 0x5a4d36);
+            string foot = loading ? loading_text() : cur_title;
+            draw_str(f, foot.c_str(), g.M, B.y + (B.h + f->xh) / 2, 0x5a4d36);
             FB.clip = full;
             draw_str(f, pct.c_str(), g.PWv - g.M - pw, B.y + (B.h + f->xh) / 2, 0x5a4d36);
         }
@@ -1900,6 +2221,7 @@ static void draw_top() {
         }
     }
     if (chooser_on && touch_mode) draw_chooser(topP);
+    if (loading) { Rect first = span_mode ? physOther : topP; FB.clip = first; fill_rect({first.x, first.y, first.w * g_pct.load() / 100, 4}, 0xf5c542); }
     if (kb_overlay()) { FB.clip = ovR; fill_rect(ovR, C_BG); draw_keys(okeys); }
     if (touch_mode) {
         FB.clip = barR;
@@ -2164,11 +2486,12 @@ static void take_result() {
     if (cur_final.rfind("about:", 0) != 0) { addr = cur_final; addr_fresh = true; }
     if (chooser_on) close_chooser();
     if (field_active >= 0) { field_active = -1; apply_layout(); }
-    LOG("loaded %s (%dx%d, %zu links, %zu fields)", cur_final.c_str(), page_w, page_h, links.size(), g_fields.size());
+    LOG("loaded %s (%dx%d, %zu links, %zu fields) [%s]", cur_final.c_str(), page_w, page_h, links.size(), g_fields.size(), cur_info.c_str());
 }
 
 int main(int argc, char** argv) {
     g_debug = getenv("BR_DEBUG") && atoi(getenv("BR_DEBUG"));
+    g_tlog = getenv("BR_TEST_LOG") && atoi(getenv("BR_TEST_LOG"));
     setvbuf(stdout, nullptr, _IOLBF, 0);
     {   // directory of the executable
         char* p = SDL_GetBasePath();
@@ -2190,6 +2513,19 @@ int main(int argc, char** argv) {
     if (getenv("BR_COOKIES") && !atoi(getenv("BR_COOKIES"))) g_set.cookies = false;     // environment overrides the saved setting
     if (getenv("BR_IMAGES") && !atoi(getenv("BR_IMAGES"))) g_set.images = false;
     apply_settings();
+    {   // never let one page take the whole device down: stop jobs at a soft RSS limit, and cap the heap as a backstop
+        size_t mem_kb = 0; char ln[160];
+        if (FILE* mf = fopen("/proc/meminfo", "r")) { while (fgets(ln, sizeof ln, mf)) if (sscanf(ln, "MemTotal: %zu kB", &mem_kb) == 1) break; fclose(mf); }
+        if (!mem_kb) mem_kb = 1024 * 1024;
+        size_t soft = std::max<size_t>(150 * 1024, std::min<size_t>(mem_kb * 45 / 100, 900 * 1024));
+        size_t hard = std::max<size_t>(256 * 1024, std::min<size_t>(mem_kb * 75 / 100, 1500 * 1024));
+        if (getenv("BR_MEM_MB")) { hard = (size_t)atoi(getenv("BR_MEM_MB")) * 1024; soft = hard * 6 / 10; }
+        if (getenv("BR_TEST_MEM_KB")) soft = (size_t)atoi(getenv("BR_TEST_MEM_KB"));
+        g_mem_soft_kb = soft;
+        struct rlimit rl; rl.rlim_cur = rl.rlim_max = (rlim_t)hard * 1024;
+        setrlimit(RLIMIT_DATA, &rl);
+        LOG("memory: %zu MB total; a page is stopped at %zu MB, heap capped at %zu MB", mem_kb / 1024, soft / 1024, hard / 1024);
+    }
     curl_global_init(CURL_GLOBAL_DEFAULT);
     {
         vector<string> cas;
@@ -2339,12 +2675,17 @@ int main(int argc, char** argv) {
         }
         if (book_mode && book_need_snap && !b_drag && sy == 0 && std::fabs(fling_vy) <= 30) {   // free scroll finished: start the page on a line
             scroll_y = snap_line(scroll_y); clamp_scroll(); book_need_snap = false; top_dirty = true;
+            TLOG("book scroll %d", scroll_y);
         }
         if (bksp_held && now > bksp_next) { text_bksp(); bksp_next = now + 70; }
         if (msg_until && now > msg_until) { msg_until = 0; bot_dirty = true; }
         take_result();
         if (tap_i < taps.size() && doc && !loading && tap_wait-- <= 0) {
             string t = taps[tap_i++];
+            if (t.rfind("a:", 0) == 0) {   // test hook: tap the first link whose address contains the text after "a:"
+                string sub = t.substr(2); t = "w";
+                for (size_t i = 0; i < links.size(); i++) if (links[i].href.find(sub) != string::npos) { t = "l:" + std::to_string(i); break; }
+            }
             if (t.rfind("k:", 0) == 0) { for (auto& k : (kb_overlay() ? okeys : keys)) if (k.k.label == t.substr(2)) { pointer_down(k.r.x + k.r.w / 2, k.r.y + k.r.h / 2); pointer_up(); break; } }
             else if (t.rfind("b:", 0) == 0) {
                 if (book_mode) { for (auto& b : bbtns) if (b.label == t.substr(2)) { int sx, sy; virt_to_dev(ktouch(), b.r.x + b.r.w / 2, b.r.y + b.r.h / 2, sx, sy); pointer_down(sx, sy); pointer_up(); break; } }
@@ -2356,6 +2697,7 @@ int main(int argc, char** argv) {
             else if (t.rfind("l:", 0) == 0) {
                 size_t i = (size_t)atoi(t.c_str() + 2);
                 if (i < links.size()) {
+                    focus_link = (int)i; ensure_focus_visible(); top_dirty = true;   // like a user scrolling the link into view
                     auto& r = links[i].r; int sx, sy;
                     if (book_mode) {
                         auto g = bgeo(); int e0 = book_break(scroll_y), cy = r.y + r.h / 2, pg = cy < e0 ? 0 : 1, ys = pg == 0 ? scroll_y : e0;
@@ -2380,8 +2722,18 @@ int main(int argc, char** argv) {
             else if (t.rfind("d:", 0) == 0) { int d = atoi(t.c_str() + 2), cx = physTouch.x + physTouch.w / 2, cy = physTouch.y + (physTouch.h - (int)(64 * U)) / 2; pointer_down(cx, cy); for (int i = 1; i <= 10; i++) pointer_move(cx, cy + d * i / 10); g_lt = 0; pointer_up(); }
             tap_wait = t == "w" ? 20 : 2;
         }
-        if (loading) { static Uint32 t = 0; if (now - t > 300) { t = now; bot_dirty = true; } }
+        if (loading) {
+            static Uint32 t = 0; static int lastp = -1;
+            if (now - t > 300) { t = now; bot_dirty = true; }
+            if (g_pct.load() != lastp) { lastp = g_pct.load(); top_dirty = true; }   // the bar over the page moves
+        }
         present();
+        if (shot && getenv("BR_SHOT_AT_PCT") && loading && g_pct.load() >= atoi(getenv("BR_SHOT_AT_PCT"))) {
+            draw_top(); draw_bottom();
+            SDL_Surface* sf2 = SDL_CreateRGBSurfaceFrom(FB.px.data(), FB.w, FB.h, 32, FB.w * 4, 0x00FF0000, 0x0000FF00, 0x000000FF, 0xFF000000);
+            SDL_SaveBMP(sf2, shot); SDL_FreeSurface(sf2);
+            LOG("screenshot while loading at %d%%", g_pct.load()); run = false;
+        }
         if (shot && doc && !loading && tap_i >= taps.size() && ++shot_frames >= 8) {
             SDL_Surface* s = SDL_CreateRGBSurfaceFrom(FB.px.data(), FB.w, FB.h, 32, FB.w * 4, 0x00FF0000, 0x0000FF00, 0x000000FF, 0xFF000000);
             SDL_SaveBMP(s, shot); SDL_FreeSurface(s);
