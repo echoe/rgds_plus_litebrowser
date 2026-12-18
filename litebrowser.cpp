@@ -231,7 +231,7 @@ static vector<std::pair<int, int>> g_items;   // (top, bottom) of text lines and
 static bool g_collect = false;
 struct Settings {
     bool images = true, css = true, cookies = true, book_cw = false;
-    int maxkb = 8192;   // page size limit (main document)
+    int maxkb = 16384;   // page size limit (main document)
     int zoom = 100;     // percent
     bool safe_layout = true;   // turn flex/grid into plain blocks (litehtml's flex layout can hang on big sites)
     int timeout_s = 60;        // give a page this long to load before stopping it
@@ -272,9 +272,60 @@ static string lower(string s);
 
 // litehtml's flexbox/grid layout can take effectively forever on real-world pages (GitHub, most modern sites) and a
 // phone-sized screen reads better as one column anyway, so flex/grid containers become plain blocks.
+// --- downloads: streamed to BR_DOWNLOAD_DIR (default litebrowser/downloads) ---
+static string downloads_dir() { const char* e = getenv("BR_DOWNLOAD_DIR"); return (e && *e) ? string(e) : g_dir + "/downloads"; }
+static void ensure_downloads_dir() { mkdir(downloads_dir().c_str(), 0755); }
+static int hexv(char c) { return c >= '0' && c <= '9' ? c - 48 : c >= 'a' && c <= 'f' ? c - 87 : c >= 'A' && c <= 'F' ? c - 55 : -1; }
+static string dl_decode(const string& s) { string o; for (size_t i = 0; i < s.size(); i++) { int a = s[i] == '%' && i + 2 < s.size() ? hexv(s[i + 1]) : -1, b = a >= 0 ? hexv(s[i + 2]) : -1; if (a >= 0 && b >= 0) { o += (char)(a * 16 + b); i += 2; } else o += s[i]; } return o; }
+static string sanitize_filename(string n) { for (auto& c : n) { unsigned char u = (unsigned char)c; if (u < 32 || c == '/' || c == '\\' || c == ':' || c == '*' || c == '?' || c == '"' || c == '<' || c == '>' || c == '|') c = '_'; } while (!n.empty() && (n.front() == '.' || n.front() == ' ')) n.erase(n.begin()); while (!n.empty() && (n.back() == '.' || n.back() == ' ')) n.pop_back(); if (n.empty()) n = "download"; return n.size() > 180 ? n.substr(0, 180) : n; }
+static string ext_for_ctype(const string& ct) { string c = lower(ct); if (c.find("zip") != string::npos) return ".zip"; if (c.find("gzip") != string::npos) return ".gz"; if (c.find("pdf") != string::npos) return ".pdf"; if (c.find("json") != string::npos) return ".json"; if (c.find("html") != string::npos) return ".html"; if (c.rfind("text/", 0) == 0) return ".txt"; return ".bin"; }
+static string filename_from_url(const string& url, const string& ct = "") { string u = url.substr(0, url.find_first_of("?#")); size_t p = u.find_last_of('/'); string n = sanitize_filename(dl_decode(p == string::npos ? u : u.substr(p + 1))); if (n.find('.') == string::npos && !ct.empty()) n += ext_for_ctype(ct); return n; }
+static bool is_download_url(const string& url) { string u = lower(url); size_t q = u.find_first_of("?#"); if (q != string::npos) u.erase(q); if (u.find("/releases/download/") != string::npos || u.find("/archive/") != string::npos) return true; static const char* E[] = {".zip", ".tar", ".gz", ".tgz", ".bz2", ".xz", ".7z", ".deb", ".rpm", ".apk", ".dmg", ".iso", ".img", ".bin", ".exe", ".msi", ".pdf", ".epub", ".mp3", ".mp4", ".mov", ".mkv", ".webm", ".wav", ".ogg", ".docx", ".xlsx", ".pptx"}; for (auto* e : E) { size_t L = strlen(e); if (u.size() >= L && u.compare(u.size() - L, L, e) == 0) return true; } return false; }
+static bool downloadable_ctype(const string& ct) { string c = lower(ct); size_t s = c.find(';'); if (s != string::npos) c.erase(s); while (!c.empty() && isspace((unsigned char)c.front())) c.erase(c.begin()); if (c.empty() || c.find("html") != string::npos || c.rfind("text/", 0) == 0 || c.find("json") != string::npos || c.rfind("image/", 0) == 0) return false; return c.rfind("application/", 0) == 0 || c.rfind("audio/", 0) == 0 || c.rfind("video/", 0) == 0; }
+static std::atomic<bool> g_dl_active{false};
+static std::mutex g_dl_mx;
+static string g_dl_msg;
+static size_t dl_wcb(char* p, size_t s, size_t n, void* u) { size_t k = s * n; FILE* f = (FILE*)u; return (k == 0 || fwrite(p, 1, k, f) == k) ? k : 0; }
+static void download_thread(string url) {
+    ensure_downloads_dir();
+    string part = downloads_dir() + "/" + filename_from_url(url) + ".part";
+    FILE* f = fopen(part.c_str(), "wb");
+    CURLcode rc = CURLE_FAILED_INIT; long code = 0; string ct, eff = url;
+    if (f) {
+        if (CURL* c = curl_easy_init()) {
+            curl_easy_setopt(c, CURLOPT_URL, url.c_str()); curl_easy_setopt(c, CURLOPT_FOLLOWLOCATION, 1L); curl_easy_setopt(c, CURLOPT_MAXREDIRS, 8L);
+            curl_easy_setopt(c, CURLOPT_PROTOCOLS, (long)(CURLPROTO_HTTP | CURLPROTO_HTTPS | CURLPROTO_FILE)); curl_easy_setopt(c, CURLOPT_REDIR_PROTOCOLS, (long)(CURLPROTO_HTTP | CURLPROTO_HTTPS));
+            curl_easy_setopt(c, CURLOPT_USERAGENT, g_ua.c_str()); curl_easy_setopt(c, CURLOPT_ACCEPT_ENCODING, ""); curl_easy_setopt(c, CURLOPT_TIMEOUT, 600L); curl_easy_setopt(c, CURLOPT_CONNECTTIMEOUT, 15L); curl_easy_setopt(c, CURLOPT_NOSIGNAL, 1L);
+            curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, dl_wcb); curl_easy_setopt(c, CURLOPT_WRITEDATA, f);
+            if (!g_cainfo.empty()) curl_easy_setopt(c, CURLOPT_CAINFO, g_cainfo.c_str());
+            if (getenv("BR_INSECURE") && atoi(getenv("BR_INSECURE"))) { curl_easy_setopt(c, CURLOPT_SSL_VERIFYPEER, 0L); curl_easy_setopt(c, CURLOPT_SSL_VERIFYHOST, 0L); }
+            if (g_cookies_on && !g_cookie_path.empty()) curl_easy_setopt(c, CURLOPT_COOKIEFILE, g_cookie_path.c_str());
+            rc = curl_easy_perform(c);
+            curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &code);
+            char* x = nullptr; curl_easy_getinfo(c, CURLINFO_CONTENT_TYPE, &x); if (x) ct = x;
+            curl_easy_getinfo(c, CURLINFO_EFFECTIVE_URL, &x); if (x) eff = x;
+            curl_easy_cleanup(c);
+        }
+        fclose(f);
+    }
+    bool ok = f && rc == CURLE_OK && (code == 0 || code < 400);
+    string dest;
+    if (ok) { dest = downloads_dir() + "/" + filename_from_url(eff, ct); ok = rename(part.c_str(), dest.c_str()) == 0; } else remove(part.c_str());
+    { std::lock_guard<std::mutex> lk(g_dl_mx); g_dl_msg = ok ? "Downloaded " + filename_from_url(dest) : "Download failed"; }
+    g_dl_active = false;
+}
+static bool start_download(const string& url) {
+    string l = lower(url);
+    if (!(l.rfind("http://", 0) == 0 || l.rfind("https://", 0) == 0 || l.rfind("file://", 0) == 0)) return false;
+    if (g_dl_active.exchange(true)) return false;
+    ensure_downloads_dir();
+    try { std::thread(download_thread, url).detach(); } catch (...) { g_dl_active = false; return false; }
+    return true;
+}
+static string download_message() { std::lock_guard<std::mutex> lk(g_dl_mx); return g_dl_msg; }
 static string defang_layout(const string& s) {
     static const struct { const char* v; const char* rep; } M[] = {{"inline-flex", "inline-block"}, {"inline-grid", "inline-block"},
-        {"-webkit-inline-box", "inline-block"}, {"-webkit-box", "block"}, {"-webkit-flex", "block"}, {"-ms-flexbox", "block"}, {"flex", "block"}, {"grid", "block"}};
+        {"-webkit-inline-box", "inline-block"}, {"-webkit-inline-flex", "inline-block"}, {"-webkit-box", "block"}, {"-webkit-flex", "block"}, {"-ms-flexbox", "block"}, {"flex", "block"}, {"grid", "block"}, {"contents", "block"}, {"flow-root", "block"}};
     string out; out.reserve(s.size());
     size_t i = 0, n = s.size();
     while (i < n) {
@@ -559,8 +610,8 @@ public:
     int img_count = 0;
     int css_total = 0, css_done = 0, img_total = 0, img_done = 0, css_files = 0, css_skipped = 0;
     size_t job_css_bytes = 0, job_img_bytes = 0;
-    static constexpr int CSS_MAX_FILES = 16, IMG_MAX = 40;
-    static constexpr size_t CSS_MAX_BYTES = 600 * 1024, IMG_MAX_BYTES = 24u << 20;
+    static constexpr int CSS_MAX_FILES = 24, IMG_MAX = 40;
+    static constexpr size_t CSS_MAX_BYTES = 1536 * 1024, IMG_MAX_BYTES = 24u << 20;
     std::vector<Rect> clips;
     void reset_job_counts() { css_total = css_done = img_total = img_done = css_files = css_skipped = 0; job_css_bytes = job_img_bytes = 0; img_count = 0; }
     void progress_update() {   // 20..80 % while styles and images arrive
@@ -886,6 +937,64 @@ static string fmt_bytes(long long b) {
     return std::to_string(b / (1024 * 1024)) + " MB";
 }
 static string urlencode(const string& s);
+struct HistLog { string url, title; };
+static vector<HistLog> g_histlog;
+static bool g_histlog_loaded = false;
+static string history_path() { return g_dir + "/history.txt"; }
+static void load_history_log() {
+    if (g_histlog_loaded) return; g_histlog_loaded = true;
+    FILE* f = fopen(history_path().c_str(), "r"); if (!f) return;
+    char line[4096];
+    while (fgets(line, sizeof line, f)) {
+        string s = line;
+        while (!s.empty() && (s.back() == '\n' || s.back() == '\r')) s.pop_back();
+        if (s.empty()) continue;
+        size_t t = s.find('\t');
+        g_histlog.push_back(t == string::npos ? HistLog{s, s} : HistLog{s.substr(0, t), s.substr(t + 1)});
+    }
+    fclose(f);
+}
+static void save_history_log() {
+    FILE* f = fopen(history_path().c_str(), "w"); if (!f) return;
+    for (auto& e : g_histlog) fprintf(f, "%s\t%s\n", e.url.c_str(), e.title.c_str());
+    fclose(f);
+}
+static void record_history(const string& url, const string& title) {
+    if (url.empty() || url.rfind("about:", 0) == 0) return;
+    load_history_log();
+    string t = title.empty() ? url : title;
+    for (auto& c : t) if (c == '\t' || c == '\n' || c == '\r') c = ' ';
+    for (size_t i = 0; i < g_histlog.size(); i++) if (g_histlog[i].url == url) { g_histlog.erase(g_histlog.begin() + (long)i); break; }
+    g_histlog.push_back({url, t});
+    while (g_histlog.size() > 500) g_histlog.erase(g_histlog.begin());
+    save_history_log();
+}
+static string history_html() {
+    load_history_log();
+    string h = "<h1>History</h1><p><a href=\"about:history-clear\">Clear history</a> &nbsp; <a href=\"about:home\">Home</a></p>";
+    if (g_histlog.empty()) h += "<p>No pages visited yet.</p>";
+    for (int i = (int)g_histlog.size() - 1; i >= 0; i--) {
+        auto& e = g_histlog[(size_t)i];
+        h += "<p><a href=\"" + html_escape(e.url) + "\">" + html_escape(e.title) + "</a><br><small>" + html_escape(e.url) + "</small> &nbsp; <a href=\"about:history-remove?u=" + urlencode(e.url) + "\">remove</a></p>";
+    }
+    return page_wrap(h);
+}
+static string downloads_html() {
+    ensure_downloads_dir(); string dir = downloads_dir();
+    string h = "<h1>Downloads</h1><p>Saved in <b>" + html_escape(dir) + "</b> (BR_DOWNLOAD_DIR overrides). Tap a file link, or press Download on a page.</p>";
+    if (g_dl_active.load()) h += "<p><b>Downloading...</b></p>";
+    string m = download_message(); if (!m.empty()) h += "<p>" + html_escape(m) + "</p>";
+    bool any = false;
+    if (DIR* d = opendir(dir.c_str())) {
+        vector<string> names;
+        while (struct dirent* e = readdir(d)) { string n = e->d_name; if (!n.empty() && n[0] != '.' && !(n.size() > 5 && n.compare(n.size() - 5, 5, ".part") == 0)) names.push_back(n); }
+        closedir(d); std::sort(names.begin(), names.end());
+        for (auto& n : names) { struct stat st; string full = dir + "/" + n; if (stat(full.c_str(), &st) == 0 && S_ISREG(st.st_mode)) { any = true; h += "<p><b>" + html_escape(n) + "</b> &nbsp; " + fmt_bytes((long long)st.st_size) + "</p>"; } }
+    }
+    if (!any) h += "<p>No downloaded files yet.</p>";
+    h += "<p style=\"margin-top:28px\"><a href=\"about:history\">History</a> &nbsp; <a href=\"about:home\">Home</a></p>";
+    return page_wrap(h);
+}
 static string home_html() {
     string h = "<h1>Lite Browser</h1><p>Type a web address or search words on the bottom screen, then tap <b>Go</b>.</p><h3>Bookmarks</h3>";
     auto bm = load_bookmarks();
@@ -893,7 +1002,7 @@ static string home_html() {
     for (auto& b : bm)
         h += "<p><a href=\"" + html_escape(b.url) + "\">" + html_escape(b.title.empty() ? b.url : b.title) + "</a> &nbsp; "
              "<a href=\"about:remove?u=" + urlencode(b.url) + "\" style=\"color:#999;font-size:smaller\">remove</a></p>";
-    h += "<p style=\"margin-top:28px\"><a href=\"about:help\">Help</a></p>";
+    h += "<p style=\"margin-top:28px\"><a href=\"about:history\">History</a> &nbsp;&nbsp; <a href=\"about:downloads\">Downloads</a> &nbsp;&nbsp; <a href=\"about:help\">Help</a></p>";
     return page_wrap(h);
 }
 static string help_html() {
@@ -915,7 +1024,7 @@ static string settings_html() {
     h += "<p>Images: " + onoff(g_set.images, "images") + "</p>";
     h += "<p>Page styles (stylesheets): " + onoff(g_set.css, "css") + "</p>";
     h += "<p>Page size limit: <b>" + (g_set.maxkb >= 1024 ? std::to_string(g_set.maxkb / 1024) + " MB" : std::to_string(g_set.maxkb) + " KB") + "</b> &nbsp; "
-         "<a href=\"about:set?maxkb=300\">300 KB</a> &nbsp; <a href=\"about:set?maxkb=1024\">1 MB</a> &nbsp; <a href=\"about:set?maxkb=8192\">8 MB</a></p>";
+         "<a href=\"about:set?maxkb=300\">300 KB</a> &nbsp; <a href=\"about:set?maxkb=1024\">1 MB</a> &nbsp; <a href=\"about:set?maxkb=8192\">8 MB</a> &nbsp; <a href=\"about:set?maxkb=16384\">16 MB</a></p>";
     h += "<p><a href=\"about:set?light=1\">Light mode</a> (images and styles off, 300 KB limit) &nbsp;&nbsp; <a href=\"about:set?light=0\">Normal mode</a></p>";
     h += "<p>Give up on a page after: <b>" + std::to_string(g_set.timeout_s) + " s</b> &nbsp; <a href=\"about:set?timeout=30\">30 s</a> &nbsp; <a href=\"about:set?timeout=60\">60 s</a> &nbsp; <a href=\"about:set?timeout=120\">2 min</a></p>";
     h += "<p>Simplify page layout (flex and grid become plain blocks): " + onoff(g_set.safe_layout, "safe") + " <br><small>Keeps big sites from freezing the browser. Turn it off only to experiment.</small></p>";
@@ -1029,6 +1138,54 @@ static string master_css_for(double S) {
     c += "button { padding: " + px(0.25) + " " + px(0.9) + "; border: 1px solid #6b6b6b; background-color: #e4e4e4; color: #000000; }\n";
     return c;
 }
+// GitHub loads release assets through <include-fragment src=".../expanded_assets/<tag>">,
+// which only JavaScript fetches: a no-JS browser gets "Assets N / Loading" and no links.
+// Fetch those fragments here and splice them in (strip_bloat() runs afterwards and cleans them).
+static string expand_include_fragments(const string& html_in, const string& base_url, int gen) {
+    string html = html_in, low = lower(html_in);
+    struct Span { size_t b, e; string src, frag; };
+    vector<Span> spans;
+    for (size_t p = 0; (p = low.find("<include-fragment", p)) != string::npos;) {
+        size_t gt = html_in.find('>', p);
+        if (gt == string::npos) break;
+        size_t e = gt + 1;
+        if (html_in[gt - 1] != '/') { size_t close = low.find("</include-fragment", gt); if (close != string::npos) { size_t cg = html_in.find('>', close); if (cg != string::npos) e = cg + 1; } }
+        string src = attr_value(html_in.substr(p, gt - p), "src");
+        if (!src.empty()) {
+            string url = resolve_url(base_url, src);
+            bool dup = false; for (auto& s : spans) if (s.src == url) dup = true;
+            if (!dup && spans.size() < 10 && lower(url).find("/expanded_assets/") != string::npos) spans.push_back({p, e, url, ""});
+        }
+        p = e;
+    }
+    for (auto& s : spans) {
+        string frag;
+        if (http_get(s.src, frag, nullptr, nullptr, 512u * 1024, 10, gen) && lower(frag).find("href") != string::npos) s.frag = frag;
+    }
+    for (int i = (int)spans.size() - 1; i >= 0; i--) { const Span& s = spans[(size_t)i]; if (!s.frag.empty()) html.replace(s.b, s.e - s.b, s.frag); }
+    return html;
+}
+static string github_repo_banner(const string& html_in, const string& base_url) {
+    string lb = lower(base_url);
+    size_t scheme = lb.find("://");
+    if (scheme == string::npos) return html_in;
+    size_t slash = lb.find('/', scheme + 3);
+    if (slash == string::npos) return html_in;
+    string host = lb.substr(scheme + 3, slash - scheme - 3);
+    if (host != "github.com" && host != "www.github.com") return html_in;
+    string path = base_url.substr(slash);
+    vector<string> seg;
+    for (size_t i = 0; i < path.size();) { size_t j = path.find_first_of("/?#", i); if (j == string::npos) j = path.size(); if (j > i) seg.push_back(path.substr(i, j - i)); if (j >= path.size() || path[j] == '?' || path[j] == '#') break; i = j + 1; }
+    if (seg.size() < 2) return html_in;
+    for (auto& s : seg) for (char c : s) if (!(isalnum((unsigned char)c) || c == '.' || c == '-' || c == '_')) return html_in;
+    if (!(seg.size() == 2 || (seg.size() == 3 && seg[2] == "releases"))) return html_in;
+    string repo = "https://github.com/" + seg[0] + "/" + seg[1];
+    string banner = "<div style=\"background:#ddf4ff;color:#0969da;padding:8px;margin:6px;font-family:sans-serif\"><b>Downloads:</b> <a href=\"" + repo + "/releases/latest\">Latest release</a> &nbsp; <a href=\"" + repo + "/releases\">All releases</a></div>\n";
+    string low = lower(html_in);
+    size_t body = low.find("<body");
+    if (body != string::npos) { size_t gt = html_in.find('>', body); if (gt != string::npos) return html_in.substr(0, gt + 1) + banner + html_in.substr(gt + 1); }
+    return banner + html_in;
+}
 static void run_job(const Job& j) {
     g_cont.job_gen = j.gen;
     g_job_gen = j.gen;
@@ -1043,6 +1200,8 @@ static void run_job(const Job& j) {
     if (j.reuse) { html = j.html; final_url = j.final_url; }
     else if (j.url == "about:home") { html = home_html(); final_url = "about:home"; }
     else if (j.url == "about:settings") { html = settings_html(); final_url = "about:settings"; }
+    else if (j.url == "about:history") { html = history_html(); final_url = "about:history"; }
+    else if (j.url == "about:downloads") { html = downloads_html(); final_url = "about:downloads"; }
     else if (j.url == "about:help") { html = help_html(); final_url = "about:help"; }
     else if (j.url == "about:error") { html = j.html; final_url = "about:error"; }
     else {
@@ -1070,6 +1229,7 @@ static void run_job(const Job& j) {
             if (tl_truncated) body = "<div style=\"background:#fff3cd;color:#664d03;padding:8px;margin:6px;font-family:sans-serif\">Page cut off at the size limit (" + std::to_string(g_set.maxkb) + " KB). Raise it in Settings to load the rest.</div>" + body;
             string lc = lower(ctype);
             if (lc.rfind("image/", 0) == 0) html = page_wrap("<img src=\"" + html_escape(final_url) + "\">");
+            else if (downloadable_ctype(ctype)) html = page_wrap("<h2>Downloadable file</h2><p><b>" + html_escape(filename_from_url(final_url, ctype)) + "</b></p><p><a href=\"about:download?u=" + urlencode(final_url) + "\">Download it</a> &nbsp; <a href=\"about:downloads\">Downloads</a></p>");
             else if (lc.rfind("text/plain", 0) == 0) html = page_wrap("<pre>" + html_escape(body) + "</pre>");
             else if (lc.empty() || lc.find("html") != string::npos || lc.find("xml") != string::npos) {
                 string head = lower(body.substr(0, 2048));
@@ -1083,6 +1243,8 @@ static void run_job(const Job& j) {
     if (g_gen.load() != j.gen) return;
     if (!j.reuse && final_url.rfind("about:", 0) != 0 && final_url.rfind("view-source:", 0) != 0) {
         size_t before = html.size();
+        html = expand_include_fragments(html, final_url, j.gen);
+        html = github_repo_banner(html, final_url);
         html = strip_bloat(html);                          // scripts + inline SVG: megabytes the page can't use
         if (g_set.safe_layout) html = defang_layout(html);  // inline <style> / style="" too
         DBG("html %zu -> %zu bytes after clean-up", before, html.size());
@@ -1371,11 +1533,23 @@ static string query_get(const string& url, const string& key) {
     }
     return "";
 }
+static void download_current() {
+    if (g_dl_active.load()) { say("A download is already in progress"); return; }
+    if (cur_html.empty()) { say("Nothing to download yet"); return; }
+    ensure_downloads_dir();
+    string name = sanitize_filename(cur_title.empty() ? string("page.html") : cur_title + ".html");
+    string dest = downloads_dir() + "/" + name;
+    FILE* f = fopen(dest.c_str(), "wb"); if (!f) { say("Could not save the page"); return; }
+    fwrite(cur_html.data(), 1, cur_html.size(), f); fclose(f); say("Saved " + name);
+}
 static void apply_settings();
 static void save_settings();
 static void zoom_to(int pct);
 static void navigate(const string& url, bool push = true, const Post& post = Post());
 static void handle_about_action(const string& url) {
+    if (url.rfind("about:history-clear", 0) == 0) { load_history_log(); g_histlog.clear(); save_history_log(); navigate("about:history", false); return; }
+    if (url.rfind("about:history-remove?", 0) == 0) { load_history_log(); string u = urldecode(query_get(url, "u")); for (size_t i = 0; i < g_histlog.size(); i++) if (g_histlog[i].url == u) { g_histlog.erase(g_histlog.begin() + (long)i); break; } save_history_log(); navigate("about:history", false); return; }
+    if (url.rfind("about:download?", 0) == 0) { string u = urldecode(query_get(url, "u")); say(start_download(u) ? "Downloading " + filename_from_url(u) : "A download is already in progress"); navigate("about:downloads", false); return; }
     if (url == "about:quit") { run = false; return; }
     if (url.rfind("about:remove?", 0) == 0) {
         string u = urldecode(query_get(url, "u"));
@@ -1401,7 +1575,8 @@ static void handle_about_action(const string& url) {
 }
 static void navigate(const string& url, bool push, const Post& post) {
     if (url.empty()) return;
-    if (url == "about:quit" || url.rfind("about:set?", 0) == 0 || url.rfind("about:remove?", 0) == 0) { handle_about_action(url); return; }
+    if (url == "about:quit" || url.rfind("about:set?", 0) == 0 || url.rfind("about:remove?", 0) == 0 || url.rfind("about:history-clear", 0) == 0 || url.rfind("about:history-remove?", 0) == 0 || url.rfind("about:download?", 0) == 0) { handle_about_action(url); return; }
+    record_history(url, url);
     pending_scroll = 0;
     if (push) {
         if (hidx >= 0 && hidx < (int)hist.size()) hist[hidx].scroll_y = scroll_y;
@@ -1499,11 +1674,13 @@ static void open_focus() {
     if (href.empty()) return;
     if (href[0] == '#') return;
     if (lower(href).rfind("javascript:", 0) == 0 || lower(href).rfind("mailto:", 0) == 0) { say("Link not supported"); return; }
-    navigate(resolve_url(g_cont.disp_base, href));
+    string dest = resolve_url(g_cont.disp_base, href);
+    if (is_download_url(dest)) { say(start_download(dest) ? "Downloading " + filename_from_url(dest) : "A download is already in progress"); return; }
+    navigate(dest);
 }
 
 // --- keyboard -----------------------------------------------------------------------------
-enum { K_CHAR, K_SHIFT, K_BKSP, K_SYM, K_SPACE, K_GO, K_TEXT, K_CLEAR, K_HIDE, K_ENTER };
+enum { K_CHAR, K_SHIFT, K_BKSP, K_SYM, K_SPACE, K_GO, K_TEXT, K_CLEAR, K_HIDE, K_ENTER, K_LEFT, K_RIGHT };
 struct Key { string label, out; float w; int kind; };
 struct KeyRect { Rect r; Key k; };
 static vector<KeyRect> keys, okeys;   // okeys: on-page-screen keyboard used in touch-browse mode while typing into a field
@@ -1511,7 +1688,7 @@ static Rect ovR;
 struct Btn { Rect r; string label; int id; };
 static vector<Btn> btns, tbtns, bbtns;   // bbtns: book-mode toolbar, in the rotated page's own coordinates
 static Rect addrR, statusR, kbR;
-enum { B_BACK, B_FWD, B_RELOAD, B_HOME, B_MARK, B_ZM, B_ZP, B_SWAP, B_QUIT, B_WIDE, B_KEYS, B_BOOK, B_FLIP, B_BSWAP, B_SETTINGS };
+enum { B_BACK, B_FWD, B_RELOAD, B_HOME, B_MARK, B_ZM, B_ZP, B_SWAP, B_QUIT, B_WIDE, B_KEYS, B_BOOK, B_FLIP, B_BSWAP, B_SETTINGS, B_HISTORY, B_DOWNLOAD };
 static Rect physTouch, physOther, pageArea, barR;   // physical panels; page area; touch-mode toolbar
 static bool span_mode = false;                      // touch mode + page spans both screens (no keyboard)
 static bool touch_mode = false;
@@ -1532,10 +1709,15 @@ static vector<vector<Key>> key_rows() {
         rows.push_back(chars("_~.,;'()*$", false));
         { vector<Key> r; r.push_back({"Clear", "", 1.5f, K_CLEAR}); auto c = chars("\"<>[]{}", false); r.insert(r.end(), c.begin(), c.end()); r.push_back({"Del", "", 1.5f, K_BKSP}); rows.push_back(r); }
     }
-    Key second = field_active >= 0 ? Key{touch_mode ? "Hide" : "Addr", "", 1.5f, K_HIDE} : Key{".com", ".com", 1.5f, K_TEXT};
-    rows.push_back({{sym_mode ? "abc" : "?123", "", 1.5f, K_SYM}, second, {"/", "/", 1, K_CHAR},
-                    {"space", " ", 3, K_SPACE},
-                    (field_active >= 0 && g_fields[field_active].area) ? Key{"Enter", "\n", 1.5f, K_ENTER} : Key{".", ".", 1, K_CHAR}, {"Go", "", 2, K_GO}});
+    vector<Key> bottom;
+    bottom.push_back({sym_mode ? "abc" : "?123", "", 1.5f, K_SYM});
+    if (field_active >= 0) bottom.push_back({touch_mode ? "Hide" : "Addr", "", 1.5f, K_HIDE});
+    else { bottom.push_back({"<", "", 0.75f, K_LEFT}); bottom.push_back({">", "", 0.75f, K_RIGHT}); }
+    bottom.push_back({"/", "/", 1, K_CHAR});
+    bottom.push_back({"space", " ", 3, K_SPACE});
+    bottom.push_back((field_active >= 0 && g_fields[field_active].area) ? Key{"Enter", "\n", 1.5f, K_ENTER} : Key{".", ".", 1, K_CHAR});
+    bottom.push_back({"Go", "", 2, K_GO});
+    rows.push_back(bottom);
     return rows;
 }
 static void build_keys(const Rect& kb, vector<KeyRect>& out) {
@@ -1559,13 +1741,16 @@ static void layout_ui() {
     int m = (int)(8 * U), g = std::max(2, (int)(5 * U));
     int y = m;
     addrR = {botP.x + m, botP.y + y, PW - 2 * m, (int)(56 * U)}; y += addrR.h + g;
-    int bh = (int)(46 * U);
+    int bh = (int)(54 * U);
     btns.clear();
-    struct { const char* l; int id; } bd[] = {{"Back", B_BACK}, {"Fwd", B_FWD}, {"Reload", B_RELOAD}, {"Home", B_HOME}, {"Mark", B_MARK},
+    struct { const char* l; int id; } bd[] = {{"Back", B_BACK}, {"Fwd", B_FWD}, {"Reload", B_RELOAD}, {"Home", B_HOME}, {"Mark", B_MARK}, {"History", B_HISTORY}, {"Download", B_DOWNLOAD},
                                               {"Zoom-", B_ZM}, {"Zoom+", B_ZP}, {"Swap", B_SWAP}, {"Book", B_BOOK}, {"Settings", B_SETTINGS}, {"Quit", B_QUIT}};
-    int n = 11, bw = (PW - 2 * m - g * (n - 1)) / n;
-    for (int i = 0; i < n; i++) btns.push_back({Rect{botP.x + m + i * (bw + g), botP.y + y, bw, bh}, bd[i].l, bd[i].id});
-    y += bh + g;
+    int n = 13, per = (n + 1) / 2;   // two rows: larger buttons
+    for (int i = 0; i < n; i++) {
+        int row = i / per, col = i % per, cnt = std::min(per, n - row * per), bw = (PW - 2 * m - g * (cnt - 1)) / cnt;
+        btns.push_back({Rect{botP.x + m + col * (bw + g), botP.y + y + row * (bh + g), bw, bh}, bd[i].l, bd[i].id});
+    }
+    y += 2 * bh + g;
     statusR = {botP.x + m, botP.y + y, PW - 2 * m, (int)(28 * U)}; y += statusR.h + g;
     kbR = {botP.x + m, botP.y + y, PW - 2 * m, PH - y - m};
     build_keys(kbR, keys);
@@ -1704,15 +1889,25 @@ static void activate_field(int fi) {
     top_dirty = bot_dirty = true;
 }
 static void deactivate_field() { if (field_active >= 0) { field_active = -1; apply_layout(); } }
+static int addr_cur = -1;   // address-bar insertion point (byte offset); -1 = at end (legacy append mode)
+static size_t addr_cur_pos() { return addr_cur < 0 || (size_t)addr_cur > addr.size() ? addr.size() : (size_t)addr_cur; }
+static void addr_move_cur(int d) {
+    if (addr_fresh) { addr_cur = d < 0 ? 0 : (int)addr.size(); addr_fresh = false; bot_dirty = true; return; }
+    size_t cur = addr_cur_pos();
+    if (d < 0) { if (cur > 0) { cur--; while (cur > 0 && ((unsigned char)addr[cur] & 0xC0) == 0x80) cur--; } }
+    else if (cur < addr.size()) { cur++; while (cur < addr.size() && ((unsigned char)addr[cur] & 0xC0) == 0x80) cur++; }
+    addr_cur = (int)cur; bot_dirty = true;
+}
 static void addr_type(const string& s) {
-    if (addr_fresh) { addr.clear(); addr_fresh = false; }
-    addr += s; bot_dirty = true;
+    if (addr_fresh) { addr.clear(); addr_fresh = false; addr_cur = 0; }
+    size_t cur = addr_cur_pos();
+    addr.insert(cur, s); addr_cur = (int)(cur + s.size()); bot_dirty = true;
 }
 static void addr_bksp() {
-    if (addr_fresh) { addr.clear(); addr_fresh = false; }
+    if (addr_fresh) { addr.clear(); addr_fresh = false; addr_cur = 0; }
     else {
-        while (!addr.empty() && ((unsigned char)addr.back() & 0xC0) == 0x80) addr.pop_back();
-        if (!addr.empty()) addr.pop_back();
+        size_t cur = addr_cur_pos();
+        if (cur > 0) { size_t p = cur - 1; while (p > 0 && ((unsigned char)addr[p] & 0xC0) == 0x80) p--; addr.erase(p, cur - p); addr_cur = (int)p; }
     }
     bot_dirty = true;
 }
@@ -1900,8 +2095,10 @@ static void press_key(const Key& k) {
         case K_SHIFT: shift_on = !shift_on; relayout_keys(); break;
         case K_SYM: sym_mode = !sym_mode; relayout_keys(); break;
         case K_BKSP: text_bksp(); break;
+        case K_LEFT: addr_move_cur(-1); break;
+        case K_RIGHT: addr_move_cur(1); break;
         case K_ENTER: text_type("\n"); break;
-        case K_CLEAR: if (field_active >= 0) g_fields[field_active].value.clear(); else { addr.clear(); addr_fresh = false; } break;
+        case K_CLEAR: if (field_active >= 0) g_fields[field_active].value.clear(); else { addr.clear(); addr_fresh = false; addr_cur = -1; } break;
         case K_HIDE: deactivate_field(); break;
         case K_GO:
             if (field_active >= 0) submit_form(g_fields[field_active].form, -1);
@@ -1920,6 +2117,8 @@ static void press_button(int id) {
         case B_WIDE: set_mode(span_mode ? 1 : 2); break;
         case B_KEYS: set_mode(0); break;
         case B_BOOK: set_mode(3); break;
+        case B_HISTORY: navigate("about:history"); break;
+        case B_DOWNLOAD: download_current(); break;
         case B_SETTINGS: navigate("about:settings"); break;
         case B_BSWAP: g_book_swap = !g_book_swap; TLOG("book swap %d", (int)g_book_swap); top_dirty = true; say("Pages swapped between the screens"); break;
         case B_FLIP: g_set.book_cw = !g_set.book_cw; TLOG("book flip %d", (int)g_set.book_cw); save_settings(); top_dirty = true; break;
@@ -2075,7 +2274,11 @@ static void draw_bottom() {
     if (addr_fresh && !addr.empty()) fill_rect({tx - 2, inner.y + 6, tw + 4, inner.h - 12}, 0x3a5fa8);
     if (addr.empty() && addr_fresh) draw_str(af, "type a web address or search...", tx, inner.y + (inner.h + af->xh) / 2, 0x7d8594);
     draw_str(af, addr.c_str(), tx, inner.y + (inner.h + af->xh) / 2, field_active >= 0 ? 0x7d8594 : C_TXT);
-    if (!addr_fresh && field_active < 0) fill_rect({tx + tw + 2, inner.y + 8, 2, inner.h - 16}, C_TXT);
+    if (!addr_fresh && field_active < 0) {
+        size_t cur = addr_cur_pos();
+        int cx = tx + (cur >= addr.size() ? tw : (int)text_w(af, addr.substr(0, cur).c_str()));
+        fill_rect({cx + 2, inner.y + 8, 2, inner.h - 16}, C_TXT);
+    }
     FB.clip = botP;
     // buttons
     for (auto& b : btns) {
