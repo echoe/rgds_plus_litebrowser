@@ -1,6 +1,6 @@
-# Lite Browser (v0.2) - dual-screen web browser for BananaOS / PortMaster
+# Lite Browser (v0.0.1) - dual-screen light no-javascript web browser for BananaOS / PortMaster
 
-The top screen displays content, the bottom screen displays a keyboard. Swap screens to scroll pages. Use Book mode in order to hold it like a book and read web pages. Download files to your device [in the program's own folder] and use History to go to previous pages if you want.
+The top screen displays content, the bottom screen displays a keyboard. Swap screens to scroll pages. Use Book mode in order to hold it like a book and read web pages. Download files to your device [they go to ports/litebrowser/downloads] and use History to go to previous pages if you want.
 
 ## Build and install
 1. On Fedora,`./build_litebrowser.sh` (podman, arm64 container; the first run takes a while under emulation).
@@ -80,3 +80,6 @@ See `tests/README.md`.
 ## Debug knobs
 `BR_DEBUG=1` logs touch/pad events. `BR_TOUCH=1|2|3` starts in touch-browse / wide / book mode. `BR_LAYOUT=side|stack`, `BR_PANELS=side|stack`, `BR_SWAP=1`,
 `BR_SWAP_AB=1`, `BR_HOME=<url>`, `BR_IMAGES=0`, `BR_COOKIES=0`, `BR_CA=<cacert.pem>`, `BR_MEM_MB=<n>` (heap cap in MB). Desktop test: `SDL_VIDEODRIVER=x11 BR_WINDOW=2048x768 ./litebrowser`.
+
+## Change log
+v0.0.1 - First public release.
