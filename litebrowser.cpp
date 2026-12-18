@@ -286,17 +286,46 @@ static std::atomic<bool> g_dl_active{false};
 static std::mutex g_dl_mx;
 static string g_dl_msg;
 static size_t dl_wcb(char* p, size_t s, size_t n, void* u) { size_t k = s * n; FILE* f = (FILE*)u; return (k == 0 || fwrite(p, 1, k, f) == k) ? k : 0; }
+static string trim_token(string s) { while (!s.empty() && (isspace((unsigned char)s.front()) || s.front() == ';')) s.erase(s.begin()); while (!s.empty() && (isspace((unsigned char)s.back()) || s.back() == ';' || s.back() == '\r' || s.back() == '\n')) s.pop_back(); return s; }
+static string disposition_filename(const string& hdr) {
+    string low = lower(hdr);
+    size_t p = low.find("filename*=");
+    if (p != string::npos) {
+        string v = trim_token(hdr.substr(p + 10));
+        size_t q1 = v.find('\''), q2 = q1 == string::npos ? string::npos : v.find('\'', q1 + 1);
+        if (q2 != string::npos) v = v.substr(q2 + 1);
+        size_t e = v.find_first_of(" \t;"); if (e != string::npos) v.erase(e);
+        return sanitize_filename(dl_decode(trim_token(v)));
+    }
+    p = low.find("filename=");
+    if (p == string::npos) return "";
+    string v = trim_token(hdr.substr(p + 9));
+    if (!v.empty() && v.front() == '"') { size_t e = v.find('"', 1); v = e == string::npos ? v.substr(1) : v.substr(1, e - 1); }
+    else { size_t e = v.find(';'); if (e != string::npos) v.erase(e); }
+    return sanitize_filename(dl_decode(trim_token(v)));
+}
+static size_t dl_hcb(char* ptr, size_t sz, size_t nm, void* u) {
+    size_t k = sz * nm; string line(ptr, k);
+    if (lower(line).rfind("content-disposition:", 0) == 0) { string fn = disposition_filename(line); if (!fn.empty()) *(string*)u = fn; }
+    return k;
+}
+static string pick_download_name(const string& url, const string& eff, const string& ct, const string& disp) {
+    string n = !disp.empty() ? sanitize_filename(disp) : filename_from_url(url);
+    if (n.find('.') == string::npos) { string e = filename_from_url(eff); if (e.find('.') != string::npos) n = e; }
+    if (n.find('.') == string::npos && !ct.empty()) n += ext_for_ctype(ct);
+    return n;
+}
 static void download_thread(string url) {
     ensure_downloads_dir();
     string part = downloads_dir() + "/" + filename_from_url(url) + ".part";
     FILE* f = fopen(part.c_str(), "wb");
-    CURLcode rc = CURLE_FAILED_INIT; long code = 0; string ct, eff = url;
+    CURLcode rc = CURLE_FAILED_INIT; long code = 0; string ct, eff = url, disp;
     if (f) {
         if (CURL* c = curl_easy_init()) {
             curl_easy_setopt(c, CURLOPT_URL, url.c_str()); curl_easy_setopt(c, CURLOPT_FOLLOWLOCATION, 1L); curl_easy_setopt(c, CURLOPT_MAXREDIRS, 8L);
             curl_easy_setopt(c, CURLOPT_PROTOCOLS, (long)(CURLPROTO_HTTP | CURLPROTO_HTTPS | CURLPROTO_FILE)); curl_easy_setopt(c, CURLOPT_REDIR_PROTOCOLS, (long)(CURLPROTO_HTTP | CURLPROTO_HTTPS));
             curl_easy_setopt(c, CURLOPT_USERAGENT, g_ua.c_str()); curl_easy_setopt(c, CURLOPT_ACCEPT_ENCODING, ""); curl_easy_setopt(c, CURLOPT_TIMEOUT, 600L); curl_easy_setopt(c, CURLOPT_CONNECTTIMEOUT, 15L); curl_easy_setopt(c, CURLOPT_NOSIGNAL, 1L);
-            curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, dl_wcb); curl_easy_setopt(c, CURLOPT_WRITEDATA, f);
+            curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, dl_wcb); curl_easy_setopt(c, CURLOPT_WRITEDATA, f); curl_easy_setopt(c, CURLOPT_HEADERFUNCTION, dl_hcb); curl_easy_setopt(c, CURLOPT_HEADERDATA, &disp);
             if (!g_cainfo.empty()) curl_easy_setopt(c, CURLOPT_CAINFO, g_cainfo.c_str());
             if (getenv("BR_INSECURE") && atoi(getenv("BR_INSECURE"))) { curl_easy_setopt(c, CURLOPT_SSL_VERIFYPEER, 0L); curl_easy_setopt(c, CURLOPT_SSL_VERIFYHOST, 0L); }
             if (g_cookies_on && !g_cookie_path.empty()) curl_easy_setopt(c, CURLOPT_COOKIEFILE, g_cookie_path.c_str());
@@ -310,7 +339,7 @@ static void download_thread(string url) {
     }
     bool ok = f && rc == CURLE_OK && (code == 0 || code < 400);
     string dest;
-    if (ok) { dest = downloads_dir() + "/" + filename_from_url(eff, ct); ok = rename(part.c_str(), dest.c_str()) == 0; } else remove(part.c_str());
+    if (ok) { dest = downloads_dir() + "/" + pick_download_name(url, eff, ct, disp); ok = rename(part.c_str(), dest.c_str()) == 0; } else remove(part.c_str());
     { std::lock_guard<std::mutex> lk(g_dl_mx); g_dl_msg = ok ? "Downloaded " + filename_from_url(dest) : "Download failed"; }
     g_dl_active = false;
 }
