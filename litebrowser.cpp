@@ -230,8 +230,8 @@ static bool g_cookies_on = true;
 static vector<std::pair<int, int>> g_items;   // (top, bottom) of text lines and images in document coordinates, for page breaks
 static bool g_collect = false;
 struct Settings {
-    bool images = true, css = true, cookies = true, book_cw = false;
-    int maxkb = 16384;   // page size limit (main document)
+    bool images = true, css = false, cookies = true, book_cw = false;
+    int maxkb = 8192;   // page size limit (main document)
     int zoom = 100;     // percent
     bool safe_layout = true;   // turn flex/grid into plain blocks (litehtml's flex layout can hang on big sites)
     int timeout_s = 60;        // give a page this long to load before stopping it
@@ -936,7 +936,7 @@ static vector<Bookmark> load_bookmarks() {
     vector<Bookmark> v;
     FILE* f = fopen(bookmarks_path().c_str(), "r");
     if (!f) {   // first run: just DuckDuckGo and Wikipedia, removable like any other bookmark
-        v = {{"https://html.duckduckgo.com/html/", "DuckDuckGo"}, {"https://en.wikipedia.org/", "Wikipedia"}};
+        v = {{"https://lite.duckduckgo.com/lite/", "DuckDuckGo"}, {"https://en.wikipedia.org/", "Wikipedia"}};
         save_bookmarks(v);
         return v;
     }
@@ -1529,7 +1529,7 @@ static string normalize_input(string s) {
     if (s.rfind("about:", 0) == 0 || s.find("://") != string::npos) return s;
     bool space = s.find(' ') != string::npos;
     bool dot = s.find('.') != string::npos || s.rfind("localhost", 0) == 0;
-    if (space || !dot) return "https://html.duckduckgo.com/html/?q=" + urlencode(s);
+    if (space || !dot) return "https://lite.duckduckgo.com/lite/?q=" + urlencode(s);
     return "https://" + s;
 }
 

@@ -2,6 +2,9 @@
 # Builds the aarch64 browser inside an arm64 container with podman and assembles dist/ for the RG DS+.
 # Usage: ./build_litebrowser.sh        (IMAGE=... to use another base image, e.g. the PortMaster builder image)
 # The default image is Debian bullseye (glibc 2.31) so the binary runs on older device firmwares.
+# If not running on aarch64 you need to install the headers:
+# Fedora: sudo dnf install qemu-user-static
+
 set -e
 cd "$(dirname "$0")"
 IMAGE=${IMAGE:-docker.io/library/debian:bullseye}
