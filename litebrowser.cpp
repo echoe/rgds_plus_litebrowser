@@ -3307,7 +3307,9 @@ static bool js_click_dispatch(int idx, bool has_default, bool& prevented) {
     js_clear_state(p);
     js_push_rects(p, g_js_rects, scroll_y, topP.h);
     js_sync_fields(p);
+    LOG("lb click dispatch idx=%d has_default=%d", idx, (int)has_default);
     JsClickRes r = js_dispatch_click(p, idx);
+    LOG("lb click dispatch -> ok=%d handled=%d prevented=%d", (int)r.ok, (int)r.handled, (int)r.prevented);
     if (!r.ok) return false;
     string html, nav, ttl; js_collect_state(p, html, nav, ttl);
     if (!nav.empty()) { string dest = resolve_url(cur_final, nav); if (dest != cur_final) { navigate(dest); return true; } }
@@ -3347,10 +3349,11 @@ static void open_focus() {
             }
         }
         if (g_fields[fld].text) { if (links[focus_link].js >= 0) { bool prev = false; if (js_click_dispatch(links[focus_link].js, true, prev)) return; } activate_field(fld); }
-        else if (g_fields[fld].submit) submit_form(g_fields[fld].form, fld);
+        else if (g_fields[fld].submit) { if (g_fields[fld].form >= 0) submit_form(g_fields[fld].form, fld); } // 55
         else if (g_fields[fld].toggle) { if (links[focus_link].js >= 0) { bool prev = false; if (js_click_dispatch(links[focus_link].js, true, prev)) return; } toggle_field(fld); }
         else if (g_fields[fld].select) { if (links[focus_link].js >= 0) { bool prev = false; if (js_click_dispatch(links[focus_link].js, true, prev)) return; } open_chooser_select(fld); }
         else if (g_fields[fld].file) open_chooser_file(fld);
+        else if (links[focus_link].js >= 0) { bool prev = false; js_click_dispatch(links[focus_link].js, false, prev); } // 55: type=button
         return;
     }
     string href = links[focus_link].href;
