@@ -924,7 +924,7 @@ static void apply_settings() {
 // ----------------------------------------------------------------------------------------------
 // page loading worker
 // ----------------------------------------------------------------------------------------------
-struct Link { Rect r; string href; int field = -1; };
+struct Link { Rect r; string href; int field = -1; int js = -1; };
 struct Field {
     string name, type, value, placeholder;
     int form = -1; bool checked = false, text = false, submit = false;
@@ -935,7 +935,8 @@ struct Field {
 };
 struct FormInfo { string action, method, enctype; };
 struct Post { string body, ct; };
-struct Job { int gen = 0; string url; Post post; bool reuse = false, book = false; string html, final_url; double scale = 1.25; int pw = 1024, ph = 768; };
+struct Job { int gen = 0; string url; Post post; bool reuse = false, book = false; string html, final_url; double scale = 1.25; int pw = 1024, ph = 768; string title_override; };
+struct JsPage;
 struct Result {
     int gen = 0; bool ready = false, reuse = false;
     litehtml::document::ptr doc;
@@ -944,6 +945,8 @@ struct Result {
     vector<Field> fields; vector<FormInfo> forms;
     int width = 0, height = 0;
     int js_scripts = 0, js_errors = 0; string js_log, js_nav;
+    JsPage* js_page = nullptr;
+    vector<std::pair<int, Rect>> js_rects;
 };
 static std::mutex g_jobmx;
 static std::condition_variable g_jobcv;
@@ -1075,7 +1078,7 @@ static string help_html() {
         "<b>B</b>: back, <b>X</b>: forward, <b>Y</b>: reload, <b>L/R</b>: page up/down (turn the page in book mode), <b>Start</b>: home. "
         "<b>Select</b>+L/R: zoom, Select+Y: light mode on/off, Select+Start: quit.</p>"
         "<h3>Zoom</h3><p>Use <b>Zoom-</b> and <b>Zoom+</b>, Select+L/R, or pinch on the touchscreen.</p>"
-        "<p>JavaScript is off by default and experimental: scripts can read the page, but cannot change it yet. Type <b>view-source:</b> before an address to see what a site sent.</p>"
+        "<p>JavaScript is off by default and experimental: scripts run on load and on tap/click, and timers keep running. Type <b>view-source:</b> before an address to see what a site sent.</p>"
         "<p><a href=\"about:home\">Back to the home page</a></p>");
 }
 static string settings_html() {
@@ -1095,7 +1098,7 @@ static string settings_html() {
     h += "<p>Give up on a page after: <b>" + std::to_string(g_set.timeout_s) + " s</b> &nbsp; <a href=\"about:set?timeout=30\">30 s</a> &nbsp; <a href=\"about:set?timeout=60\">60 s</a> &nbsp; <a href=\"about:set?timeout=120\">2 min</a></p>";
     h += "<p>Simplify page layout (flex and grid become plain blocks): " + onoff(g_set.safe_layout, "safe") + " <br><small>Keeps big sites from freezing the browser. Turn it off only to experiment.</small></p>";
     h += "<p>Test big pages first (stops a page that would freeze or run out of memory): " + onoff(g_set.probe, "probe") + "</p>";
-    h += "<p>JavaScript (experimental; scripts can read the page but not change it yet): " + onoff(g_set.js, "js") + "</p>";
+    h += "<p>JavaScript (experimental; scripts run on load and on tap/click, and may change the page): " + onoff(g_set.js, "js") + "</p>";
     h += "<p>Downloaded this session: <b>" + fmt_bytes(g_bytes_total.load()) + "</b></p>";
     h += "<h3>Reading</h3><p>Zoom: <b>" + std::to_string(g_set.zoom) + "%</b> &nbsp; <a href=\"about:set?zoom=100\">reset to 100%</a> (change it with Zoom- / Zoom+)</p>";
     h += string("<p>Book mode: device turned <b>") + (g_set.book_cw ? "clockwise" : "counter-clockwise") + "</b> &nbsp; "
@@ -1388,8 +1391,8 @@ static string js_elements_js(litehtml::document::ptr doc) {
         if (!el || els.size() >= 2000) return;
         int idx = (int)els.size();
         JsElSnap e; e.parent = parent;
-        const char* tn = el->get_tagName(); e.tag = tn ? tn : "";
-        static const char* AN[] = {"id", "class", "href", "src", "name", "type", "value", "action", "method", "title", "alt", "placeholder", "rel", "target", "role", "for", "colspan", "rowspan"};
+        const char* tn = el->get_tagName(); e.tag = (tn && *tn) ? tn : "#text";
+        static const char* AN[] = {"id", "class", "style", "onclick", "onchange", "onsubmit", "checked", "selected", "disabled", "hidden", "href", "src", "name", "type", "value", "action", "method", "title", "alt", "placeholder", "rel", "target", "role", "for", "colspan", "rowspan"};
         for (auto* a : AN) { const char* v = el->get_attr(a); if (v) e.attrs.push_back({a, v}); }
         for (auto& kv : e.attrs) { if (kv.first == "id") e.id = kv.second; if (kv.first == "class") e.cls = kv.second; }
         string t; el->get_text(t); e.text = t.substr(0, 2000);
@@ -1426,14 +1429,14 @@ globalThis.__LB_DIRTY__ = 0;
   function syncFields(s){ s.id = s.attrs.id || ""; s.className = s.attrs.class || ""; }
   function computeText(i, d){
     var s = EL[i]; if(!s || (d || 0) > 200) return "";
-    if(s.tag === "#text") return s._own !== undefined ? s._own : (s.textContent || "");
+    if(s.tag === "#text" || !s.tag) return s._own !== undefined ? s._own : (s.textContent || "");
     if(s._own !== undefined){ var t = s._own; (s.kids || []).forEach(function(k){ t += computeText(k, (d || 0) + 1); }); return t; }
     return s.textContent || "";
   }
   function ownText(s){
     if(s._own !== undefined) return s._own;
     var t = s.textContent || "";
-    (s.kids || []).forEach(function(k){ var c = EL[k]; if(!c || c.tag === "#text") return; var ct = computeText(k, 0); if(ct){ var p = t.indexOf(ct); if(p >= 0) t = t.slice(0, p) + " " + t.slice(p + ct.length); } });
+    (s.kids || []).forEach(function(k){ var c = EL[k]; if(!c || c.tag === "#text" || !c.tag) return; var ct = computeText(k, 0); if(ct){ var p = t.indexOf(ct); if(p >= 0) t = t.slice(0, p) + " " + t.slice(p + ct.length); } });
     return t;
   }
   function materialize(i){ var s = EL[i]; if(s && s._own === undefined) s._own = ownText(s); }
@@ -1478,13 +1481,15 @@ globalThis.__LB_DIRTY__ = 0;
   var VOID = {area:1, base:1, br:1, col:1, embed:1, hr:1, img:1, input:1, link:1, meta:1, param:1, source:1, track:1, wbr:1};
   function serNode(i, d){
     var s = EL[i]; if(!s || (d || 0) > 200) return "";
-    if(s.tag === "#text") return escText(s._own !== undefined ? s._own : (s.textContent || ""));
+    if(s.tag === "#text" || !s.tag) return escText(s._own !== undefined ? s._own : (s.textContent || ""));
     if(s.tag === "#frag") return (s.kids || []).map(function(k){ return serNode(k, (d || 0) + 1); }).join("");
     var tag = s.tag.toLowerCase(), h = "<" + tag, a;
-    for(a in s.attrs) h += " " + a + '="' + escAttr(s.attrs[a]) + '"';
+    for(a in s.attrs) if(a !== "data-lb-el") h += " " + a + '="' + escAttr(s.attrs[a]) + '"';
+    h += ' data-lb-el="' + i + '"';
     h += ">";
     if(VOID[tag]) return h;
-    return h + escText(ownText(s)) + (s.kids || []).map(function(k){ return serNode(k, (d || 0) + 1); }).join("") + "</" + tag + ">";
+    var hasText = (s.kids || []).some(function(k){ return EL[k] && EL[k].tag === "#text"; });
+    return h + (hasText ? "" : escText(ownText(s))) + (s.kids || []).map(function(k){ return serNode(k, (d || 0) + 1); }).join("") + "</" + tag + ">";
   }
   globalThis.__lb_serialize = function(){ if(!EL.length) return ""; var h = "<!DOCTYPE html>\n" + serNode(0, 0); return h.length > 2000000 ? "" : h; };
   function parseInto(parentI, html){
@@ -1557,7 +1562,7 @@ globalThis.__LB_DIRTY__ = 0;
       getElementsByClassName:function(c){ var self = this, want = String(c).split(/\s+/)[0]; return descendants(self._i).filter(function(j){ return (" " + (EL[j].className || "") + " ").indexOf(" " + want + " ") >= 0; }).map(wrap); },
       addEventListener:function(t, f){ (s._ls = s._ls || {})[t] = s._ls[t] || []; if(typeof f === "function") s._ls[t].push(f); },
       removeEventListener:function(t, f){ var a = s._ls && s._ls[String(t)]; if(a){ var p = a.indexOf(f); if(p >= 0) a.splice(p, 1); } },
-      focus:function(){}, blur:function(){}, click:function(){}
+      focus:function(){}, blur:function(){}, click:function(){ globalThis.__lb_click(i); }
     };
     s._w = o;
     Object.defineProperty(o, "tagName", {get:function(){ return (s.tag || "").toUpperCase(); }, enumerable:true});
@@ -1719,6 +1724,30 @@ globalThis.__LB_DIRTY__ = 0;
     (listeners.document[type]||[]).slice().forEach(function(f){ try{ f(ev); }catch(e){ globalThis.console.error(String(e)); } });
     var prop = globalThis["on"+type]; if(typeof prop==="function") try{ prop(ev); }catch(e){ globalThis.console.error(String(e)); }
   };
+  globalThis.__lb_click = function(idx){
+    var handled=false, stop=false;
+    if(idx===undefined||idx===null||idx<0||idx>=EL.length) return {handled:false, prevented:false};
+    var ev={type:"click", target:wrap(idx), currentTarget:null, bubbles:true, defaultPrevented:false,
+      preventDefault:function(){ ev.defaultPrevented=true; },
+      stopPropagation:function(){ stop=true; },
+      stopImmediatePropagation:function(){ stop=true; }};
+    var p=idx;
+    while(p>=0 && !stop){
+      var s=EL[p], o=wrap(p); ev.currentTarget=o;
+      var ls=(s._ls&&s._ls.click||[]).slice();
+      for(var i=0;i<ls.length;i++){ handled=true; try{ ls[i].call(o,ev); }catch(e){ globalThis.console.error(String(e)); } if(stop) break; }
+      if(!stop && s.attrs && s.attrs.onclick!==undefined){ handled=true; try{ var r=new Function("event", s.attrs.onclick).call(o,ev); if(r===false) ev.preventDefault(); }catch(e){ globalThis.console.error(String(e)); } }
+      p=s.parent;
+    }
+    if(!stop){
+      var dl=(listeners.document.click||[]).slice();
+      for(var i2=0;i2<dl.length;i2++){ handled=true; try{ dl[i2].call(globalThis.document,ev); }catch(e){ globalThis.console.error(String(e)); } }
+      var wl=(listeners.window.click||[]).slice();
+      for(var i3=0;i3<wl.length;i3++){ handled=true; try{ wl[i3].call(globalThis,ev); }catch(e){ globalThis.console.error(String(e)); } }
+      if(typeof globalThis.onclick==="function"){ handled=true; try{ globalThis.onclick.call(globalThis,ev); }catch(e){ globalThis.console.error(String(e)); } }
+    }
+    return {handled:handled, prevented:ev.defaultPrevented};
+  };
 })();
 )LBJS";
 static bool js_eval(JsPage* p, const string& code, const string& name) {
@@ -1766,17 +1795,18 @@ static void js_pump(JsPage* p) {
         calls++;
     }
 }
-static void run_page_scripts(const vector<JsScript>& scripts, litehtml::document::ptr doc, const string& url, const string& title, int pw, int ph, int gen, int& errors_out, string& log_out, string& nav_out, string& html_out, string& title_out) {
-    JsPage page; page.gen = gen;
+static void run_page_scripts(const vector<JsScript>& scripts, litehtml::document::ptr doc, const string& url, const string& title, int pw, int ph, int gen, int& errors_out, string& log_out, string& nav_out, string& html_out, string& title_out, JsPage** page_out) {
+    JsPage* page_ptr = new JsPage;
+    JsPage& page = *page_ptr; page.gen = gen;
     long long page_deadline = g_deadline_ms.load();
     page.deadline = page_deadline ? std::min(page_deadline, now_ms() + 5000) : now_ms() + 5000;
     page.rt = JS_NewRuntime();
-    if (!page.rt) { errors_out = 1; log_out = "error: could not create JS runtime"; return; }
+    if (!page.rt) { errors_out = 1; log_out = "error: could not create JS runtime"; delete page_ptr; return; }
     JS_SetMemoryLimit(page.rt, 64u * 1024 * 1024);
     JS_SetMaxStackSize(page.rt, 4 * 1024 * 1024);
     JS_SetInterruptHandler(page.rt, js_interrupt, &page);
     page.ctx = JS_NewContext(page.rt);
-    if (!page.ctx) { JS_FreeRuntime(page.rt); errors_out = 1; log_out = "error: could not create JS context"; return; }
+    if (!page.ctx) { JS_FreeRuntime(page.rt); errors_out = 1; log_out = "error: could not create JS context"; delete page_ptr; return; }
     JS_SetContextOpaque(page.ctx, &page);
     JSValue global = JS_GetGlobalObject(page.ctx);
     JSValue console_obj = JS_NewObject(page.ctx);
@@ -1837,9 +1867,107 @@ static void run_page_scripts(const vector<JsScript>& scripts, litehtml::document
         JS_FreeValue(page.ctx, g);
     }
     errors_out = page.errors; log_out = page.log;
+    if (page_out) { page.deadline = 0; *page_out = page_ptr; return; }   // Phase 4: main thread owns it from here
     for (auto& t : page.timers) JS_FreeValue(page.ctx, t.cb);
     JS_FreeContext(page.ctx);
     JS_FreeRuntime(page.rt);
+}
+static void js_destroy_page(JsPage* p) {
+    if (!p) return;
+    if (p->ctx) { for (auto& t : p->timers) JS_FreeValue(p->ctx, t.cb); JS_FreeContext(p->ctx); }
+    if (p->rt) JS_FreeRuntime(p->rt);
+    delete p;
+}
+static void js_clear_state(JsPage* p) {
+    if (!p || !p->ctx) return;
+    JSValue g = JS_GetGlobalObject(p->ctx);
+    JS_SetPropertyStr(p->ctx, g, "__LB_DIRTY__", JS_NewInt32(p->ctx, 0));
+    JS_SetPropertyStr(p->ctx, g, "__LB_NAV__", JS_NewString(p->ctx, ""));
+    JS_FreeValue(p->ctx, g);
+}
+static void js_collect_state(JsPage* p, string& html_out, string& nav_out, string& title_out) {
+    html_out.clear(); nav_out.clear(); title_out.clear();
+    if (!p || !p->ctx) return;
+    JSValue g = JS_GetGlobalObject(p->ctx);
+    JSValue d = JS_GetPropertyStr(p->ctx, g, "__LB_DIRTY__");
+    bool dirty = js_str(p->ctx, d) == "1";
+    JS_FreeValue(p->ctx, d);
+    if (dirty) {
+        JSValue f = JS_GetPropertyStr(p->ctx, g, "__lb_serialize");
+        if (JS_IsFunction(p->ctx, f)) {
+            JSValue r = JS_Call(p->ctx, f, JS_UNDEFINED, 0, nullptr);
+            if (!JS_IsException(r)) html_out = js_str(p->ctx, r);
+            else js_report(p, "serialize");
+            JS_FreeValue(p->ctx, r);
+        }
+        JS_FreeValue(p->ctx, f);
+    }
+    JSValue n = JS_GetPropertyStr(p->ctx, g, "__LB_NAV__");
+    if (!JS_IsUndefined(n) && !JS_IsNull(n)) nav_out = js_str(p->ctx, n);
+    JS_FreeValue(p->ctx, n);
+    JSValue t = JS_GetPropertyStr(p->ctx, g, "__LB_TIT__");
+    title_out = js_str(p->ctx, t);
+    JS_FreeValue(p->ctx, t);
+    JS_FreeValue(p->ctx, g);
+    if (dirty) js_clear_state(p);
+}
+struct JsClickRes { bool ok = false, handled = false, prevented = false; };
+static JsClickRes js_dispatch_click(JsPage* p, int idx) {
+    JsClickRes out;
+    if (!p || !p->ctx || idx < 0) return out;
+    p->deadline = now_ms() + 1000;
+    JSValue g = JS_GetGlobalObject(p->ctx);
+    JSValue f = JS_GetPropertyStr(p->ctx, g, "__lb_click");
+    if (JS_IsFunction(p->ctx, f)) {
+        JSValue a = JS_NewInt32(p->ctx, idx);
+        JSValue r = JS_Call(p->ctx, f, JS_UNDEFINED, 1, &a);
+        JS_FreeValue(p->ctx, a);
+        out.ok = true;
+        if (JS_IsException(r)) js_report(p, "click");
+        else if (!JS_IsUndefined(r) && !JS_IsNull(r)) {
+            JSValue h = JS_GetPropertyStr(p->ctx, r, "handled");
+            out.handled = js_str(p->ctx, h) == "true";
+            JS_FreeValue(p->ctx, h);
+            JSValue pv = JS_GetPropertyStr(p->ctx, r, "prevented");
+            out.prevented = js_str(p->ctx, pv) == "true";
+            JS_FreeValue(p->ctx, pv);
+        }
+        JS_FreeValue(p->ctx, r);
+    }
+    JS_FreeValue(p->ctx, f);
+    JS_FreeValue(p->ctx, g);
+    p->deadline = 0;
+    return out;
+}
+static bool js_pump_due(JsPage* p) {
+    if (!p || !p->ctx) return false;
+    p->deadline = now_ms() + 200;
+    bool ran = false;
+    int calls = 0;
+    while (!p->timers.empty() && calls < 20) {
+        if (js_deadline_hit(p)) break;
+        size_t best = 0;
+        for (size_t i = 1; i < p->timers.size(); i++) if (p->timers[i].due < p->timers[best].due) best = i;
+        long long now = now_ms();
+        if (p->timers[best].due > now) break;
+        JsTimer t = p->timers[best];
+        if (t.every > 0) {
+            p->timers[best].due = now + t.every;
+            JSValue r = JS_Call(p->ctx, t.cb, JS_UNDEFINED, 0, nullptr);
+            if (JS_IsException(r)) js_report(p, "timer");
+            JS_FreeValue(p->ctx, r);
+        } else {
+            JSValue cb = t.cb;
+            p->timers.erase(p->timers.begin() + (long)best);
+            JSValue r = JS_Call(p->ctx, cb, JS_UNDEFINED, 0, nullptr);
+            JS_FreeValue(p->ctx, cb);
+            if (JS_IsException(r)) js_report(p, "timer");
+            JS_FreeValue(p->ctx, r);
+        }
+        ran = true; calls++;
+    }
+    p->deadline = 0;
+    return ran;
 }
 static void run_job(const Job& j) {
     g_cont.job_gen = j.gen;
@@ -1852,7 +1980,7 @@ static void run_job(const Job& j) {
     g_deadline_ms = t_start + (long long)std::max(5, g_set.timeout_s) * 1000;
     struct DeadlineClear { ~DeadlineClear() { g_deadline_ms = 0; } } deadline_clear;
     string html, final_url = j.url, ctype, info;
-    vector<JsScript> js_scripts_list; int js_errors = 0; string js_log, js_nav, js_html, js_title;
+    vector<JsScript> js_scripts_list; int js_errors = 0; string js_log, js_nav, js_html, js_title; JsPage* js_page = nullptr;
     if (j.reuse) { html = j.html; final_url = j.final_url; }
     else if (j.url == "about:home") { html = home_html(); final_url = "about:home"; }
     else if (j.url == "about:settings") { html = settings_html(); final_url = "about:settings"; }
@@ -1938,11 +2066,12 @@ static void run_job(const Job& j) {
     guard_check();
     doc->render(j.pw);
     if (g_set.js && !js_scripts_list.empty() && g_gen.load() == j.gen)
-        run_page_scripts(js_scripts_list, doc, final_url, g_cont.load_title, j.pw, j.ph, j.gen, js_errors, js_log, js_nav, js_html, js_title);
+        run_page_scripts(js_scripts_list, doc, final_url, g_cont.load_title, j.pw, j.ph, j.gen, js_errors, js_log, js_nav, js_html, js_title, &js_page);
     if (!js_html.empty() && g_gen.load() == j.gen) {
         auto d2 = litehtml::document::createFromString(js_html.c_str(), &g_cont, master.c_str());
         if (d2) { d2->render(j.pw); doc = d2; html = js_html; if (!js_title.empty()) g_cont.load_title = js_title; LOG("[js] re-rendered mutated DOM (%zu bytes)", js_html.size()); }
     }
+    if (!j.title_override.empty()) g_cont.load_title = j.title_override;
     set_pct(95);
     bool empty_page = false;
     {   // blank-page diagnosis: no visible text at all usually means "needs JavaScript" or a block page
@@ -1958,6 +2087,7 @@ static void run_job(const Job& j) {
         auto d2 = litehtml::document::createFromString(note.c_str(), &g_cont, master.c_str());
         if (d2) { d2->render(j.pw); doc = d2; }
     }
+    if (empty_page && js_page) { js_destroy_page(js_page); js_page = nullptr; }
     Result r;
     r.gen = j.gen; r.doc = doc; r.html = html; r.final_url = final_url; r.title = g_cont.load_title; r.base = g_cont.load_base;
     r.width = doc->width(); r.height = doc->height();
@@ -1969,10 +2099,31 @@ static void run_job(const Job& j) {
     r.info = info; r.reuse = j.reuse;
     if (empty_page) r.info += (r.info.empty() ? "" : " - ") + string("page is empty");
     r.js_scripts = (int)js_scripts_list.size(); r.js_errors = js_errors; r.js_log = js_log; r.js_nav = js_nav;
+    r.js_page = js_page;
     if (!js_scripts_list.empty()) r.info += string(r.info.empty() ? " - " : " - ") + "JS: " + std::to_string(js_scripts_list.size()) + " script(s), " + std::to_string(js_errors) + " error(s)";
     if (!js_html.empty()) r.info += " - JS mutated DOM";
     if (!js_nav.empty()) r.info += " - JS wanted: " + js_nav.substr(0, 80);    
     try {
+        std::unordered_map<litehtml::element*, int> js_index_of;
+        if (g_set.js && doc && doc->root()) {
+            int js_walk_n = 0;
+            std::function<void(const litehtml::element::ptr&)> js_walk;
+            js_walk = [&](const litehtml::element::ptr& e) {
+                if (!e) return;
+                int my_idx = -1;
+                const char* lb = e->get_attr("data-lb-el");
+                if (lb && *lb) my_idx = atoi(lb);
+                else if (js_walk_n < 2000) my_idx = js_walk_n;
+                if (js_walk_n < 2000) js_walk_n++;
+                if (my_idx >= 0) {
+                    js_index_of[e.get()] = my_idx;
+                    try { auto pp = e->get_placement(); if (pp.width > 0 && pp.height > 0) r.js_rects.push_back({my_idx, Rect{pp.x, pp.y, pp.width, pp.height}}); } catch (...) {}
+                }
+                auto kids = e->children();
+                for (auto& c : kids) js_walk(c);
+            };
+            js_walk(doc->root());
+        }
         auto els = doc->root()->select_all("a");
         for (auto& el : els) {
             const char* href = el->get_attr("href");
@@ -1985,7 +2136,8 @@ static void run_job(const Job& j) {
             Rect u = bx[0];
             for (size_t i = 1; i < bx.size(); i++) if (bx[i].y == u.y) { int x1 = std::max(u.x + u.w, bx[i].x + bx[i].w); u.x = std::min(u.x, bx[i].x); u.w = x1 - u.x; }
             if (u.w < 2 || u.h < 2) continue;
-            r.links.push_back({u, href});
+            int jsidx = -1; { auto ij = js_index_of.find(el.get()); if (ij != js_index_of.end()) jsidx = ij->second; }
+            r.links.push_back({u, href, -1, jsidx});
         }
         // forms and their controls
         auto formList = doc->root()->select_all("form");
@@ -2043,7 +2195,8 @@ static void run_job(const Job& j) {
                 r.fields.push_back(f); felems.push_back(el.get());
                 if (t != "hidden") {
                     auto p = el->get_placement();
-                    if (p.width >= 6 && p.height >= 6) r.links.push_back({Rect{p.x, p.y, p.width, p.height}, "", fi});
+                    int jsidx = -1; { auto ij = js_index_of.find(el.get()); if (ij != js_index_of.end()) jsidx = ij->second; }
+                    if (p.width >= 6 && p.height >= 6) r.links.push_back({Rect{p.x, p.y, p.width, p.height}, "", fi, jsidx});
                 }
             }
         }
@@ -2066,7 +2219,7 @@ static void run_job(const Job& j) {
     } catch (...) {}
     std::sort(r.links.begin(), r.links.end(), [](const Link& a, const Link& b) { return a.r.y != b.r.y ? a.r.y < b.r.y : a.r.x < b.r.x; });
     r.ready = true;
-    if (g_gen.load() != j.gen) return;
+    if (g_gen.load() != j.gen) { if (js_page) js_destroy_page(js_page); return; }
     std::lock_guard<std::mutex> lk(g_jobmx);
     g_res = std::move(r);
 }
@@ -2129,6 +2282,10 @@ static string cur_html, cur_final, cur_title, cur_info;
 static vector<Link> links;
 static vector<Field> g_fields;
 static vector<FormInfo> g_forms;
+static JsPage* g_js_page = nullptr;   // live JS runtime for current page (main thread only, Phase 4)
+static vector<std::pair<int, Rect>> g_js_rects;
+static bool g_js_rerender = false;     // a JS-mutation re-render job is in flight
+static void js_destroy_active() { if (g_js_page) { js_destroy_page(g_js_page); g_js_page = nullptr; } g_js_rects.clear(); g_js_rerender = false; }
 static bool chooser_on = false;   // dropdown / file-picker list is open
 static int field_active = -1;   // index into g_fields of the text field being typed into, or -1 (address bar)
 static int focus_link = -1;
@@ -2172,11 +2329,22 @@ static string normalize_input(string s) {
 }
 
 static void start_load(const string& url, bool reuse, const Post& post = Post()) {
+    js_destroy_active();   // Phase 4: a new navigation ends the old page's JS
     Job j;
     j.gen = ++g_gen;
     j.url = url; j.post = post; j.reuse = reuse; j.scale = zoom_scale(); j.book = book_mode; j.pw = topP.w; j.ph = topP.h;
     if (reuse) { j.html = cur_html; j.final_url = cur_final; }
     loading = true; bot_dirty = true;
+    post_job(j);
+}
+// Re-lay out a page after a JS mutation: same worker pipeline, but the live runtime stays ours.
+static void js_rerender_from_html(const string& html, const string& title) {
+    { FILE* df = fopen((g_dir + "/js-last.html").c_str(), "w"); if (df) { fwrite(html.data(), 1, html.size(), df); fclose(df); } }
+    Job j;
+    j.gen = ++g_gen; j.url = cur_final; j.reuse = true; j.html = html; j.final_url = cur_final; j.title_override = title;
+    j.scale = zoom_scale(); j.book = book_mode; j.pw = topP.w; j.ph = topP.h;
+    if (g_js_page) { g_js_page->gen = j.gen; g_js_page->deadline = 0; }
+    g_js_rerender = true; loading = true; bot_dirty = true;
     post_job(j);
 }
 static string urldecode(const string& s) {
@@ -2335,10 +2503,27 @@ static void submit_form(int form, int submit_field);
 static void toggle_field(int fi);
 static void open_chooser_select(int fi);
 static void open_chooser_file(int fi);
+// Run a JS click handler for element idx. Returns true if the browser should NOT do its default action.
+static bool js_click_dispatch(int idx, bool has_default, bool& prevented) {
+    prevented = false;
+    if (!g_js_page || idx < 0 || loading) return false;
+    JsPage* p = g_js_page; p->gen = g_gen.load();
+    js_clear_state(p);
+    JsClickRes r = js_dispatch_click(p, idx);
+    if (!r.ok) return false;
+    string html, nav, ttl; js_collect_state(p, html, nav, ttl);
+    if (!nav.empty()) { string dest = resolve_url(cur_final, nav); if (dest != cur_final) { navigate(dest); return true; } }
+    prevented = r.prevented;
+    if (has_default && !prevented) return false;
+    if (!html.empty()) { js_rerender_from_html(html, ttl); return true; }
+    return r.handled;
+}
 static void open_focus() {
     if (focus_link < 0 || focus_link >= (int)links.size()) return;
     int fld = links[focus_link].field;
     if (fld >= 0 && fld < (int)g_fields.size()) {
+        // Phase 4: a submit/button with a JS handler runs it first; preventDefault (or no form to submit) stops the default.
+        if (g_fields[fld].submit && links[focus_link].js >= 0) { bool prev = false; bool has_def = g_fields[fld].form >= 0; if (js_click_dispatch(links[focus_link].js, has_def, prev)) return; }
         if (g_fields[fld].text) activate_field(fld);
         else if (g_fields[fld].submit) submit_form(g_fields[fld].form, fld);
         else if (g_fields[fld].toggle) toggle_field(fld);
@@ -2347,6 +2532,7 @@ static void open_focus() {
         return;
     }
     string href = links[focus_link].href;
+    if (links[focus_link].js >= 0) { bool prev = false; if (js_click_dispatch(links[focus_link].js, true, prev)) return; }
     if (href.empty()) return;
     if (href[0] == '#') return;
     if (lower(href).rfind("javascript:", 0) == 0 || lower(href).rfind("mailto:", 0) == 0) { say("Link not supported"); return; }
@@ -3154,6 +3340,12 @@ static void tap_page(int x, int y) {
             return;
         }
     }
+    if (g_js_page && !loading) {
+        for (int i = (int)g_js_rects.size() - 1; i >= 0; i--) {
+            const Rect& r = g_js_rects[i].second;
+            if (dx >= r.x && dx < r.x + r.w && dy >= r.y && dy < r.y + r.h) { bool prev = false; js_click_dispatch(g_js_rects[i].first, false, prev); return; }
+        }
+    }
 }
 static bool b_drag = false, b_moved = false;
 static int b_axis = 0;           // 0 undecided, 1 vertical (scroll), 2 horizontal (turn page)
@@ -3169,6 +3361,12 @@ static void book_tap(int vx, int vy, int page) {
     for (int i = (int)links.size() - 1; i >= 0; i--) {
         const Rect& r = links[i].r;
         if (dx >= r.x - pad && dx < r.x + r.w + pad && dy >= r.y - pad && dy < r.y + r.h + pad) { focus_link = i; top_dirty = true; open_focus(); return; }
+    }
+    if (g_js_page && !loading) {
+        for (int i = (int)g_js_rects.size() - 1; i >= 0; i--) {
+            const Rect& r = g_js_rects[i].second;
+            if (dx >= r.x && dx < r.x + r.w && dy >= r.y && dy < r.y + r.h) { bool prev = false; js_click_dispatch(g_js_rects[i].first, false, prev); return; }
+        }
     }
 }
 static std::map<long long, std::pair<float, float>> g_fingers;
@@ -3343,10 +3541,20 @@ static void take_result() {
     {
         std::lock_guard<std::mutex> lk(g_jobmx);
         if (!g_res.ready) return;
-        if (g_res.gen != g_gen.load()) { g_res = Result(); return; }
+        if (g_res.gen != g_gen.load()) { JsPage* stale = g_res.js_page; g_res = Result(); if (stale) js_destroy_page(stale); return; }
         r = std::move(g_res); g_res = Result();
     }
-    if (r.final_url == cur_final && r.fields.size() == g_fields.size())   // same page re-laid out (zoom): keep typed text
+    bool was_js_rerender = g_js_rerender;
+    if (was_js_rerender) {
+        g_js_rerender = false;
+        if (r.js_page) { js_destroy_page(g_js_page); g_js_page = r.js_page; }
+        if (g_js_page) g_js_page->gen = r.gen;
+        g_js_rects = r.js_rects;
+    } else {
+        js_destroy_active();
+        if (r.js_page) { g_js_page = r.js_page; g_js_rects = r.js_rects; }
+    }
+    if (!was_js_rerender && r.final_url == cur_final && r.fields.size() == g_fields.size())   // same page re-laid out (zoom): keep typed text
         for (size_t i = 0; i < r.fields.size(); i++) {
             Field& n = r.fields[i]; const Field& o = g_fields[i];
             if (n.type == o.type && (n.text || n.select || n.toggle || n.file)) { n.value = o.value; n.sel = o.sel; n.checked = o.checked; n.filepath = o.filepath; }
@@ -3560,6 +3768,15 @@ int main(int argc, char** argv) {
         if (bksp_held && now > bksp_next) { text_bksp(); bksp_next = now + 70; }
         if (msg_until && now > msg_until) { msg_until = 0; bot_dirty = true; }
         take_result();
+        if (g_js_page && !loading && !chooser_on) {
+            g_js_page->gen = g_gen.load();
+            js_clear_state(g_js_page);
+            if (js_pump_due(g_js_page)) {
+                string html, nav, ttl; js_collect_state(g_js_page, html, nav, ttl);
+                if (!nav.empty()) { string dest = resolve_url(cur_final, nav); if (dest != cur_final) navigate(dest); }
+                else if (!html.empty()) js_rerender_from_html(html, ttl);
+            }
+        }
         if (tap_i < taps.size() && doc && !loading && tap_wait-- <= 0) {
             string t = taps[tap_i++];
             if (t.rfind("a:", 0) == 0) {   // test hook: tap the first link whose address contains the text after "a:"
@@ -3636,6 +3853,7 @@ int main(int argc, char** argv) {
         g_quit = true; g_gen++;
         g_jobcv.notify_all();
     }
+    js_destroy_active();
     worker.join();
     SDL_Quit();
     _exit(0);   // skip static destructors (litehtml documents hold font pointers owned by the container)
