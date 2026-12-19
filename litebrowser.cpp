@@ -1417,25 +1417,206 @@ static string js_elements_js(litehtml::document::ptr doc) {
 }
 static const char* JS_BOOTSTRAP = R"LBJS(
 globalThis.__LB_NAV__ = "";
+globalThis.__LB_DIRTY__ = 0;
 (function(){
   var EL = globalThis.__LB_EL__ || [];
   var listeners = {document:{}, window:{}};
   function descendants(i){ var out=[]; (function rec(j){ (EL[j].kids||[]).forEach(function(k){ out.push(k); rec(k); }); })(i); return out; }
+  function markDirty(){ globalThis.__LB_DIRTY__ = 1; }
+  function syncFields(s){ s.id = s.attrs.id || ""; s.className = s.attrs.class || ""; }
+  function computeText(i, d){
+    var s = EL[i]; if(!s || (d || 0) > 200) return "";
+    if(s.tag === "#text") return s._own !== undefined ? s._own : (s.textContent || "");
+    if(s._own !== undefined){ var t = s._own; (s.kids || []).forEach(function(k){ t += computeText(k, (d || 0) + 1); }); return t; }
+    return s.textContent || "";
+  }
+  function ownText(s){
+    if(s._own !== undefined) return s._own;
+    var t = s.textContent || "";
+    (s.kids || []).forEach(function(k){ var c = EL[k]; if(!c || c.tag === "#text") return; var ct = computeText(k, 0); if(ct){ var p = t.indexOf(ct); if(p >= 0) t = t.slice(0, p) + " " + t.slice(p + ct.length); } });
+    return t;
+  }
+  function materialize(i){ var s = EL[i]; if(s && s._own === undefined) s._own = ownText(s); }
+  function materializeChain(i){ var chain = [], p = i; while(p >= 0){ chain.push(p); p = EL[p].parent; } for(var k = chain.length - 1; k >= 0; k--) materialize(chain[k]); }
+  function isAnc(a, b){ var p = b; while(p >= 0){ if(p === a) return true; p = EL[p].parent; } return false; }
+  function addKid(parentI, childI){
+    if(isAnc(childI, parentI)) return false;
+    materializeChain(parentI);
+    EL[parentI].kids.push(childI); EL[childI].parent = parentI; return true;
+  }
+  function detach(i){
+    var s = EL[i]; if(!s || s.parent < 0) return;
+    var p = EL[s.parent];
+    if(p){ materializeChain(s.parent); var k = p.kids.indexOf(i); if(k >= 0) p.kids.splice(k, 1); }
+    s.parent = -1;
+  }
+  function newNode(tag, text){
+    if(EL.length >= 4000) return -1;
+    EL.push({tag:tag, id:"", className:"", textContent:text || "", _own:text || "", parent:-1, kids:[], attrs:{}});
+    return EL.length - 1;
+  }
+  function styleMap(s){
+    if(!s._smap){
+      s._smap = {};
+      String(s.attrs.style || "").split(";").forEach(function(d){ var p = d.indexOf(":"); if(p > 0) s._smap[d.slice(0, p).trim().toLowerCase()] = d.slice(p + 1).trim(); });
+    }
+    return s._smap;
+  }
+  function syncStyle(s){
+    var parts = [], m = styleMap(s), k;
+    for(k in m) parts.push(k + ":" + m[k]);
+    if(parts.length) s.attrs.style = parts.join(";"); else delete s.attrs.style;
+  }
+  function kebab(p){ return String(p).replace(/[A-Z]/g, function(c){ return "-" + c.toLowerCase(); }); }
+  function escText(v){ return String(v).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;"); }
+  function escAttr(v){ return escText(v).replace(/"/g, "&quot;"); }
+  function decEnt(t){
+    return String(t).replace(/&#x([0-9a-fA-F]+);/g, function(m, n){ return String.fromCharCode(parseInt(n, 16)); })
+      .replace(/&#(\d+);/g, function(m, n){ return String.fromCharCode(+n); })
+      .replace(/&nbsp;/g, "\u00a0").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quot;/g, '"').replace(/&#39;|&apos;/g, "'").replace(/&amp;/g, "&");
+  }
+  var VOID = {area:1, base:1, br:1, col:1, embed:1, hr:1, img:1, input:1, link:1, meta:1, param:1, source:1, track:1, wbr:1};
+  function serNode(i, d){
+    var s = EL[i]; if(!s || (d || 0) > 200) return "";
+    if(s.tag === "#text") return escText(s._own !== undefined ? s._own : (s.textContent || ""));
+    if(s.tag === "#frag") return (s.kids || []).map(function(k){ return serNode(k, (d || 0) + 1); }).join("");
+    var tag = s.tag.toLowerCase(), h = "<" + tag, a;
+    for(a in s.attrs) h += " " + a + '="' + escAttr(s.attrs[a]) + '"';
+    h += ">";
+    if(VOID[tag]) return h;
+    return h + escText(ownText(s)) + (s.kids || []).map(function(k){ return serNode(k, (d || 0) + 1); }).join("") + "</" + tag + ">";
+  }
+  globalThis.__lb_serialize = function(){ if(!EL.length) return ""; var h = "<!DOCTYPE html>\n" + serNode(0, 0); return h.length > 2000000 ? "" : h; };
+  function parseInto(parentI, html){
+    var stack = [parentI];
+    var re = /<!--[\s\S]*?-->|<[^>]+>|[^<]+/g, m;
+    while((m = re.exec(html)) !== null){
+      if(EL.length >= 4000) break;
+      var tok = m[0], cur = stack[stack.length - 1];
+      if(tok[0] !== "<"){
+        var ti = newNode("#text", decEnt(tok)); if(ti >= 0) addKid(cur, ti);
+      } else if(tok[1] === "!"){
+        continue;
+      } else if(tok[1] === "/"){
+        var cn = tok.slice(2).replace(/[^A-Za-z0-9-]/g, "").toLowerCase(), k;
+        for(k = stack.length - 1; k > 0; k--){ if(EL[stack[k]].tag === cn){ stack.length = k; break; } }
+      } else {
+        var inner = tok.slice(1, -1), mm = inner.match(/^([A-Za-z][A-Za-z0-9-]*)([\s\S]*)$/);
+        if(!mm) continue;
+        var tag = mm[1].toLowerCase(), ni = newNode(tag, "");
+        if(ni < 0) break;
+        var ns = EL[ni];
+        var are = /([A-Za-z_:][A-Za-z0-9_:.\-]*)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'`>]+)))?/g, am;
+        while((am = are.exec(mm[2])) !== null){ var an = am[1].toLowerCase(); if(an) ns.attrs[an] = decEnt(am[2] !== undefined ? am[2] : (am[3] !== undefined ? am[3] : (am[4] !== undefined ? am[4] : ""))); }
+        syncFields(ns); addKid(cur, ni);
+        if(!VOID[tag] && !/\/\s*$/.test(inner)) stack.push(ni);
+      }
+    }
+  }
   function wrap(i){
     var s = EL[i]; if(!s) return null; if(s._w) return s._w;
     var o = {
-      tagName:(s.tag||"").toUpperCase(), nodeName:(s.tag||"").toUpperCase(), id:s.id||"", className:s.className||"",
-      textContent:s.textContent||"", parentNode:null, childNodes:[], children:[], _i:i,
-      getAttribute:function(n){ var v=s.attrs[String(n).toLowerCase()]; return v===undefined?null:v; },
-      hasAttribute:function(n){ return s.attrs[String(n).toLowerCase()]!==undefined; },
-      querySelector:function(sel){ var r=queryAll(sel,this._i); return r.length?r[0]:null; },
-      querySelectorAll:function(sel){ return queryAll(sel,this._i); },
-      getElementsByTagName:function(t){ var self=this; return descendants(self._i).filter(function(j){ return !t||t==="*"||EL[j].tag.toLowerCase()===String(t).toLowerCase(); }).map(wrap); }
+      _i:i,
+      getAttribute:function(n){ n = String(n).toLowerCase(); var v = s.attrs[n]; return v === undefined ? null : v; },
+      setAttribute:function(n, v){ n = String(n).toLowerCase(); s.attrs[n] = String(v); syncFields(s); if(n === "style") delete s._smap; markDirty(); },
+      removeAttribute:function(n){ n = String(n).toLowerCase(); delete s.attrs[n]; syncFields(s); if(n === "style") delete s._smap; markDirty(); },
+      hasAttribute:function(n){ return s.attrs[String(n).toLowerCase()] !== undefined; },
+      toggleAttribute:function(n, f){ n = String(n).toLowerCase(); var has = s.attrs[n] !== undefined; if(f === undefined) f = !has; if(f && !has){ s.attrs[n] = ""; markDirty(); } else if(!f && has){ delete s.attrs[n]; markDirty(); } return !!f; },
+      appendChild:function(c){ if(!c || c._i === undefined) return c; detach(c._i); addKid(i, c._i); markDirty(); return c; },
+      insertBefore:function(c, ref){
+        if(!c || c._i === undefined) return c;
+        detach(c._i); materializeChain(i);
+        var at = ref && ref._i !== undefined ? s.kids.indexOf(ref._i) : -1;
+        if(at < 0) s.kids.push(c._i); else s.kids.splice(at, 0, c._i);
+        EL[c._i].parent = i; markDirty(); return c;
+      },
+      removeChild:function(c){ if(!c || c._i === undefined || EL[c._i].parent !== i) throw new Error("not a child"); detach(c._i); markDirty(); return c; },
+      replaceChild:function(c, old){
+        if(!old || old._i === undefined) return old;
+        var at = s.kids.indexOf(old._i);
+        if(c && c._i !== undefined) detach(c._i);
+        detach(old._i); materializeChain(i);
+        if(c && c._i !== undefined && !isAnc(c._i, i)){
+          if(at < 0 || at > s.kids.length) s.kids.push(c._i); else s.kids.splice(at, 0, c._i);
+          EL[c._i].parent = i;
+        }
+        markDirty(); return old;
+      },
+      remove:function(){ detach(i); markDirty(); },
+      append:function(){
+        for(var a = 0; a < arguments.length; a++){
+          var x = arguments[a];
+          if(typeof x === "string"){ var ti = newNode("#text", x); if(ti >= 0) addKid(i, ti); }
+          else if(x && x._i !== undefined){ detach(x._i); addKid(i, x._i); }
+        }
+        markDirty();
+      },
+      querySelector:function(sel){ var r = queryAll(sel, this._i); return r.length ? r[0] : null; },
+      querySelectorAll:function(sel){ return queryAll(sel, this._i); },
+      getElementsByTagName:function(t){ var self = this; return descendants(self._i).filter(function(j){ return !t || t === "*" || EL[j].tag.toLowerCase() === String(t).toLowerCase(); }).map(wrap); },
+      getElementsByClassName:function(c){ var self = this, want = String(c).split(/\s+/)[0]; return descendants(self._i).filter(function(j){ return (" " + (EL[j].className || "") + " ").indexOf(" " + want + " ") >= 0; }).map(wrap); },
+      addEventListener:function(t, f){ (s._ls = s._ls || {})[t] = s._ls[t] || []; if(typeof f === "function") s._ls[t].push(f); },
+      removeEventListener:function(t, f){ var a = s._ls && s._ls[String(t)]; if(a){ var p = a.indexOf(f); if(p >= 0) a.splice(p, 1); } },
+      focus:function(){}, blur:function(){}, click:function(){}
     };
     s._w = o;
-    o.parentNode = s.parent>=0 ? wrap(s.parent) : null;
-    o.childNodes = (s.kids||[]).map(wrap);
-    o.children = o.childNodes.filter(function(c){ return c && c.tagName; });
+    Object.defineProperty(o, "tagName", {get:function(){ return (s.tag || "").toUpperCase(); }, enumerable:true});
+    Object.defineProperty(o, "nodeName", {get:function(){ return (s.tag || "").toUpperCase(); }, enumerable:true});
+    Object.defineProperty(o, "id", {get:function(){ return s.id || ""; }, set:function(v){ s.id = String(v); if(v) s.attrs.id = String(v); else delete s.attrs.id; markDirty(); }, enumerable:true, configurable:true});
+    Object.defineProperty(o, "className", {get:function(){ return s.className || ""; }, set:function(v){ s.className = String(v); if(v) s.attrs["class"] = String(v); else delete s.attrs["class"]; markDirty(); }, enumerable:true, configurable:true});
+    Object.defineProperty(o, "textContent", {get:function(){ return computeText(i, 0); }, set:function(v){ if(s.parent >= 0) materializeChain(s.parent); s._own = String(v); s.kids = []; s.textContent = String(v); markDirty(); }, enumerable:true, configurable:true});
+    Object.defineProperty(o, "innerText", {get:function(){ return computeText(i, 0); }, set:function(v){ o.textContent = String(v); }, enumerable:true, configurable:true});
+    Object.defineProperty(o, "innerHTML", {
+      get:function(){ if(!(s.kids || []).length) return escText(s._own !== undefined ? s._own : ownText(s)); return s.kids.map(function(k){ return serNode(k, 0); }).join(""); },
+      set:function(v){ if(s.parent >= 0) materializeChain(s.parent); s.kids = []; s._own = ""; parseInto(i, String(v)); markDirty(); },
+      enumerable:true, configurable:true});
+    Object.defineProperty(o, "outerHTML", {
+      get:function(){ return serNode(i, 0); },
+      set:function(v){
+        var p = s.parent; if(p < 0) return;
+        var pk = EL[p].kids, at = pk.indexOf(i);
+        detach(i);
+        var fi = newNode("#frag", ""); if(fi < 0) return;
+        parseInto(fi, String(v));
+        var nk = EL[fi].kids.slice(); EL[fi].kids = [];
+        materializeChain(p);
+        nk.forEach(function(k){ EL[k].parent = p; });
+        pk.splice.apply(pk, [at < 0 ? pk.length : at, 0].concat(nk));
+        markDirty();
+      },
+      enumerable:true, configurable:true});
+    Object.defineProperty(o, "parentNode", {get:function(){ return s.parent >= 0 ? wrap(s.parent) : null; }});
+    Object.defineProperty(o, "parentElement", {get:function(){ return s.parent >= 0 ? wrap(s.parent) : null; }});
+    Object.defineProperty(o, "childNodes", {get:function(){ return (s.kids || []).map(wrap); }});
+    Object.defineProperty(o, "children", {get:function(){ return (s.kids || []).filter(function(k){ return EL[k] && EL[k].tag !== "#text" && EL[k].tag !== "#frag"; }).map(wrap); }});
+    Object.defineProperty(o, "firstChild", {get:function(){ return s.kids && s.kids.length ? wrap(s.kids[0]) : null; }});
+    Object.defineProperty(o, "lastChild", {get:function(){ return s.kids && s.kids.length ? wrap(s.kids[s.kids.length - 1]) : null; }});
+    Object.defineProperty(o, "nextSibling", {get:function(){ if(s.parent < 0) return null; var pk = EL[s.parent].kids, p = pk.indexOf(i); return p >= 0 && p + 1 < pk.length ? wrap(pk[p + 1]) : null; }});
+    Object.defineProperty(o, "previousSibling", {get:function(){ if(s.parent < 0) return null; var pk = EL[s.parent].kids, p = pk.indexOf(i); return p > 0 ? wrap(pk[p - 1]) : null; }});
+    Object.defineProperty(o, "hidden", {get:function(){ return s.attrs.hidden !== undefined; }, set:function(v){ if(v) s.attrs.hidden = ""; else delete s.attrs.hidden; markDirty(); }, enumerable:true, configurable:true});
+    Object.defineProperty(o, "value", {get:function(){ return s.tag === "textarea" ? computeText(i, 0) : (s.attrs.value !== undefined ? s.attrs.value : ""); }, set:function(v){ if(s.tag === "textarea"){ s._own = String(v); s.kids = []; } else s.attrs.value = String(v); markDirty(); }, enumerable:true, configurable:true});
+    Object.defineProperty(o, "checked", {get:function(){ return s.attrs.checked !== undefined; }, set:function(v){ if(v) s.attrs.checked = "checked"; else delete s.attrs.checked; markDirty(); }, enumerable:true, configurable:true});
+    ["href", "src", "action", "name", "alt", "placeholder", "type", "title"].forEach(function(p){
+      Object.defineProperty(o, p, {get:function(){ var v = s.attrs[p]; return v === undefined ? "" : v; }, set:function(v){ s.attrs[p] = String(v); markDirty(); }, enumerable:true, configurable:true});
+    });
+    o.classList = {
+      _t:function(){ return (s.className || "").split(/\s+/).filter(Boolean); },
+      _save:function(t){ o.className = t.join(" "); },
+      add:function(){ var t = this._t(); for(var a = 0; a < arguments.length; a++){ var c = String(arguments[a]); if(c && t.indexOf(c) < 0) t.push(c); } this._save(t); },
+      remove:function(){ var rm = []; for(var a = 0; a < arguments.length; a++) rm.push(String(arguments[a])); this._save(this._t().filter(function(c){ return rm.indexOf(c) < 0; })); },
+      toggle:function(c, f){ c = String(c); var t = this._t(), has = t.indexOf(c) >= 0, want = f === undefined ? !has : !!f; if(want && !has) t.push(c); if(!want) t = t.filter(function(x){ return x !== c; }); this._save(t); return want; },
+      contains:function(c){ return this._t().indexOf(String(c)) >= 0; }
+    };
+    o.style = new Proxy({}, {
+      get:function(t, p){ if(p === "cssText") return s.attrs.style || ""; if(typeof p !== "string") return undefined; return styleMap(s)[kebab(p)] || ""; },
+      set:function(t, p, v){
+        if(p === "cssText"){ s.attrs.style = String(v); delete s._smap; markDirty(); return true; }
+        if(typeof p !== "string") return true;
+        var k = kebab(p), m = styleMap(s);
+        if(v === "" || v === null || v === undefined) delete m[k]; else m[k] = String(v);
+        syncStyle(s); markDirty(); return true;
+      }
+    });
     return o;
   }
   function matchSimple(s, part){
@@ -1495,19 +1676,24 @@ globalThis.__LB_NAV__ = "";
     return out;
   }
   var bodyI=-1; EL.forEach(function(s,j){ if(bodyI<0 && s.tag.toLowerCase()==="body") bodyI=j; });
+  var headI=-1; EL.forEach(function(s,j){ if(headI<0 && s.tag.toLowerCase()==="head") headI=j; });
   globalThis.document = {
     title: globalThis.__LB_TITLE__ || "",
     documentElement: wrap(0),
     body: bodyI>=0 ? wrap(bodyI) : null,
+    head: headI>=0 ? wrap(headI) : null,
     getElementById:function(id){ for(var j=0;j<EL.length;j++) if(EL[j].attrs.id===String(id)) return wrap(j); return null; },
     getElementsByTagName: byTag,
     getElementsByClassName:function(c){ return queryAll("."+String(c).split(/\s+/)[0]); },
     querySelector:function(sel){ var r=queryAll(sel); return r.length?r[0]:null; },
     querySelectorAll:function(sel){ return queryAll(sel); },
-    createElement:function(t){ return {tagName:String(t).toUpperCase(), style:{}, children:[], setAttribute:function(k,v){ this[k]=v; }, getAttribute:function(){ return null; }, appendChild:function(c){ this.children.push(c); return c; }}; },
+    createElement:function(t){ var tag = String(t).toLowerCase(); if(!/^[a-z][a-z0-9-]*$/.test(tag)) tag = "div"; var ni = newNode(tag, ""); return ni >= 0 ? wrap(ni) : null; },
+    createTextNode:function(t){ var ni = newNode("#text", String(t)); return ni >= 0 ? wrap(ni) : null; },
+    createDocumentFragment:function(){ var ni = newNode("#frag", ""); return ni >= 0 ? wrap(ni) : null; },
     addEventListener:function(t,f){ (listeners.document[t]=listeners.document[t]||[]).push(f); },
     removeEventListener:function(t,f){ var a=listeners.document[t]||[]; var i=a.indexOf(f); if(i>=0) a.splice(i,1); }
   };
+  try { var __lb_t = globalThis.document.title || ""; Object.defineProperty(globalThis.document, "title", {get:function(){ return globalThis.__LB_TIT__ || ""; }, set:function(v){ globalThis.__LB_TIT__ = String(v); globalThis.__LB_DIRTY__ = 1; }, enumerable:true, configurable:true}); globalThis.__LB_TIT__ = __lb_t; } catch(e){}
   var href = globalThis.__LB_URL__ || "";
   function nav(u){ globalThis.__LB_NAV__ = String(u); }
   var loc = {protocol:"", host:"", hostname:"", pathname:"", search:"", hash:"", origin:"", assign:nav, replace:nav, reload:function(){}, toString:function(){ return href; }};
@@ -1580,7 +1766,7 @@ static void js_pump(JsPage* p) {
         calls++;
     }
 }
-static void run_page_scripts(const vector<JsScript>& scripts, litehtml::document::ptr doc, const string& url, const string& title, int pw, int ph, int gen, int& errors_out, string& log_out, string& nav_out) {
+static void run_page_scripts(const vector<JsScript>& scripts, litehtml::document::ptr doc, const string& url, const string& title, int pw, int ph, int gen, int& errors_out, string& log_out, string& nav_out, string& html_out, string& title_out) {
     JsPage page; page.gen = gen;
     long long page_deadline = g_deadline_ms.load();
     page.deadline = page_deadline ? std::min(page_deadline, now_ms() + 5000) : now_ms() + 5000;
@@ -1625,6 +1811,26 @@ static void run_page_scripts(const vector<JsScript>& scripts, litehtml::document
     js_pump(&page);
     {
         JSValue g = JS_GetGlobalObject(page.ctx);
+        JSValue d = JS_GetPropertyStr(page.ctx, g, "__LB_DIRTY__");
+        bool dirty = js_str(page.ctx, d) == "1";
+        JS_FreeValue(page.ctx, d);
+        if (dirty) {
+            JSValue f = JS_GetPropertyStr(page.ctx, g, "__lb_serialize");
+            if (JS_IsFunction(page.ctx, f)) {
+                JSValue r = JS_Call(page.ctx, f, JS_UNDEFINED, 0, nullptr);
+                if (!JS_IsException(r)) html_out = js_str(page.ctx, r);
+                else js_report(&page, "serialize");
+                JS_FreeValue(page.ctx, r);
+            }
+            JS_FreeValue(page.ctx, f);
+            JSValue t = JS_GetPropertyStr(page.ctx, g, "__LB_TIT__");
+            title_out = js_str(page.ctx, t);
+            JS_FreeValue(page.ctx, t);
+        }
+        JS_FreeValue(page.ctx, g);
+    }
+    {
+        JSValue g = JS_GetGlobalObject(page.ctx);
         JSValue n = JS_GetPropertyStr(page.ctx, g, "__LB_NAV__");
         if (!JS_IsUndefined(n) && !JS_IsNull(n)) nav_out = js_str(page.ctx, n);
         JS_FreeValue(page.ctx, n);
@@ -1646,7 +1852,7 @@ static void run_job(const Job& j) {
     g_deadline_ms = t_start + (long long)std::max(5, g_set.timeout_s) * 1000;
     struct DeadlineClear { ~DeadlineClear() { g_deadline_ms = 0; } } deadline_clear;
     string html, final_url = j.url, ctype, info;
-    vector<JsScript> js_scripts_list; int js_errors = 0; string js_log, js_nav;
+    vector<JsScript> js_scripts_list; int js_errors = 0; string js_log, js_nav, js_html, js_title;
     if (j.reuse) { html = j.html; final_url = j.final_url; }
     else if (j.url == "about:home") { html = home_html(); final_url = "about:home"; }
     else if (j.url == "about:settings") { html = settings_html(); final_url = "about:settings"; }
@@ -1732,7 +1938,11 @@ static void run_job(const Job& j) {
     guard_check();
     doc->render(j.pw);
     if (g_set.js && !js_scripts_list.empty() && g_gen.load() == j.gen)
-        run_page_scripts(js_scripts_list, doc, final_url, g_cont.load_title, j.pw, j.ph, j.gen, js_errors, js_log, js_nav);
+        run_page_scripts(js_scripts_list, doc, final_url, g_cont.load_title, j.pw, j.ph, j.gen, js_errors, js_log, js_nav, js_html, js_title);
+    if (!js_html.empty() && g_gen.load() == j.gen) {
+        auto d2 = litehtml::document::createFromString(js_html.c_str(), &g_cont, master.c_str());
+        if (d2) { d2->render(j.pw); doc = d2; html = js_html; if (!js_title.empty()) g_cont.load_title = js_title; LOG("[js] re-rendered mutated DOM (%zu bytes)", js_html.size()); }
+    }
     set_pct(95);
     bool empty_page = false;
     {   // blank-page diagnosis: no visible text at all usually means "needs JavaScript" or a block page
@@ -1760,6 +1970,7 @@ static void run_job(const Job& j) {
     if (empty_page) r.info += (r.info.empty() ? "" : " - ") + string("page is empty");
     r.js_scripts = (int)js_scripts_list.size(); r.js_errors = js_errors; r.js_log = js_log; r.js_nav = js_nav;
     if (!js_scripts_list.empty()) r.info += string(r.info.empty() ? " - " : " - ") + "JS: " + std::to_string(js_scripts_list.size()) + " script(s), " + std::to_string(js_errors) + " error(s)";
+    if (!js_html.empty()) r.info += " - JS mutated DOM";
     if (!js_nav.empty()) r.info += " - JS wanted: " + js_nav.substr(0, 80);    
     try {
         auto els = doc->root()->select_all("a");
