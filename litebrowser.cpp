@@ -2857,8 +2857,8 @@ static void run_job(const Job& j) {
                 if (!e) return;
                 int my_idx = -1;
                 const char* lb = e->get_attr("data-lb-el");
-                if (false) my_idx = atoi(lb); // 54: snapshot ordinal (js_walk_n), NOT previous runtime data-lb-el
-                else if (js_walk_n < 2000) my_idx = js_walk_n;
+                if (!js_html.empty() && lb && *lb) my_idx = atoi(lb); // 57: doc re-parsed from this runtime's serialization; stamp == EL index in installed runtime
+                else if (js_html.empty() && js_walk_n < 2000) my_idx = js_walk_n; // 57: unmutated doc; ordinal == snapshot ordinal
                 if (js_walk_n < 2000) js_walk_n++;
                 if (my_idx >= 0) {
                     js_index_of[e.get()] = my_idx;
