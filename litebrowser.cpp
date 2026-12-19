@@ -1081,6 +1081,13 @@ static string help_html() {
         "<p>JavaScript is off by default and experimental: scripts run on load and on tap/click, and timers keep running. Type <b>view-source:</b> before an address to see what a site sent.</p>"
         "<p><a href=\"about:home\">Back to the home page</a></p>");
 }
+static string g_js_log_all;
+static string jslog_html() {
+    string h = "<h1>JavaScript log</h1><p><a href=\"about:settings\">Settings</a> &nbsp; <a href=\"about:home\">Home</a></p>";
+    h += "<p><small>Errors and console output from page scripts, newest at the bottom. Not saved across restarts.</small></p>";
+    h += "<pre>" + html_escape(g_js_log_all.empty() ? string("(no JS activity logged yet)") : g_js_log_all) + "</pre>";
+    return page_wrap(h);
+}
 static string settings_html() {
     auto onoff = [](bool v, const char* key) {
         return string("<b>") + (v ? "ON" : "OFF") + "</b> &nbsp; <a href=\"about:set?" + key + "=" + (v ? "0" : "1") + "\">turn " + (v ? "off" : "on") + "</a>";
@@ -1099,6 +1106,7 @@ static string settings_html() {
     h += "<p>Simplify page layout (flex and grid become plain blocks): " + onoff(g_set.safe_layout, "safe") + " <br><small>Keeps big sites from freezing the browser. Turn it off only to experiment.</small></p>";
     h += "<p>Test big pages first (stops a page that would freeze or run out of memory): " + onoff(g_set.probe, "probe") + "</p>";
     h += "<p>JavaScript (experimental; scripts run on load and on tap/click, and may change the page): " + onoff(g_set.js, "js") + "</p>";
+    h += "<p><a href=\"about:jslog\">JavaScript log</a> (errors from the last pages visited)</p>";
     h += "<p>Downloaded this session: <b>" + fmt_bytes(g_bytes_total.load()) + "</b></p>";
     h += "<h3>Reading</h3><p>Zoom: <b>" + std::to_string(g_set.zoom) + "%</b> &nbsp; <a href=\"about:set?zoom=100\">reset to 100%</a> (change it with Zoom- / Zoom+)</p>";
     h += string("<p>Book mode: device turned <b>") + (g_set.book_cw ? "clockwise" : "counter-clockwise") + "</b> &nbsp; "
@@ -1353,7 +1361,7 @@ static string js_quote(const string& s) {
 static void collect_scripts(const string& html, const string& base, int gen, vector<JsScript>& out) {
     string low = lower(html);
     size_t total = 0;
-    for (size_t p = 0; p < html.size() && out.size() < 20;) {
+    for (size_t p = 0; p < html.size() && out.size() < 40;) {
         p = low.find("<script", p);
         if (p == string::npos) break;
         size_t gt = html.find('>', p);
@@ -1365,17 +1373,30 @@ static void collect_scripts(const string& html, const string& base, int gen, vec
         if (body_e == string::npos) break;
         string code = html.substr(body_b, body_e - body_b);
         bool js_type = type.empty() || type.find("javascript") != string::npos || type.find("ecmascript") != string::npos;
-        if (type == "module") LOG("[js] skipping module script (not in Phase 1)");
-        else if (js_type) {
+        bool module_ok = false;
+        if (type == "module") {
+            module_ok = code.find("import ") == string::npos && code.find("\nimport") == string::npos && code.find("export ") == string::npos && code.find("export{") == string::npos;
+            if (!module_ok) LOG("[js] skipping module script (has imports/exports)");
+        }
+        if (js_type || module_ok) {
             string src = attr_value(open, "src"), code2;
             string name = src.empty() ? ("inline-" + std::to_string(out.size() + 1)) : src;
             if (!src.empty()) {
                 string url = resolve_url(base, src), fetched;
                 name = url;
-                if (http_get(url, fetched, nullptr, nullptr, 512u * 1024, 10, gen)) code2 = fetched;
+                bool lb_skip = url.find("googletagmanager.com") != string::npos || url.find("google-analytics.com") != string::npos ||
+                    url.find("doubleclick.net") != string::npos || url.find("googlesyndication.com") != string::npos ||
+                    url.find("facebook.com/tr") != string::npos || url.find("connect.facebook.net") != string::npos ||
+                    url.find("analytics.tiktok.com") != string::npos || url.find("hotjar") != string::npos ||
+                    url.find("mixpanel.com") != string::npos || url.find("segment.io") != string::npos || url.find("segment.com") != string::npos ||
+                    url.find("amplitude.com") != string::npos || url.find("clarity.ms") != string::npos || url.find("bat.bing.com") != string::npos ||
+                    url.find("adsbygoogle") != string::npos || url.find("amazon-adsystem.com") != string::npos || url.find("criteo.") != string::npos ||
+                    url.find("taboola.com") != string::npos || url.find("outbrain.com") != string::npos;
+                if (lb_skip) LOG("[js] skipped tracker %s", url.c_str());
+                else if (http_get(url, fetched, nullptr, nullptr, 1024u * 1024, 10, gen)) code2 = fetched;
             } else code2 = code;
-            if (code2.size() > 512 * 1024) code2.resize(512 * 1024);
-            if (code2.find_first_not_of(" \t\r\n") != string::npos && total + code2.size() <= 1024 * 1024) {
+            if (code2.size() > 1024 * 1024) code2.resize(1024 * 1024);
+            if (code2.find_first_not_of(" \t\r\n") != string::npos && total + code2.size() <= 2048 * 1024) {
                 total += code2.size();
                 out.push_back({code2, name});
             }
@@ -1392,7 +1413,7 @@ static string js_elements_js(litehtml::document::ptr doc) {
         int idx = (int)els.size();
         JsElSnap e; e.parent = parent;
         const char* tn = el->get_tagName(); e.tag = (tn && *tn) ? tn : "#text";
-        static const char* AN[] = {"id", "class", "style", "onclick", "onchange", "onsubmit", "checked", "selected", "disabled", "hidden", "href", "src", "name", "type", "value", "action", "method", "title", "alt", "placeholder", "rel", "target", "role", "for", "colspan", "rowspan"};
+        static const char* AN[] = {"id", "class", "style", "onclick", "onchange", "onsubmit", "oninput", "onfocus", "onblur", "onmouseover", "onmouseout", "onmouseenter", "onmouseleave", "onkeydown", "onkeypress", "onkeyup", "onload", "onerror", "onscroll", "onsearch", "onselect", "ontoggle", "oninvalid", "onreset", "onbeforeinput", "onpointerdown", "onpointerup", "ontouchstart", "ontouchend", "onanimationstart", "onanimationend", "ontransitionend", "checked", "selected", "disabled", "hidden", "readonly", "required", "multiple", "autofocus", "novalidate", "formnovalidate", "href", "src", "action", "method", "name", "type", "value", "title", "alt", "placeholder", "rel", "target", "role", "for", "colspan", "rowspan", "span", "scope", "headers", "abbr", "lang", "dir", "tabindex", "accesskey", "contenteditable", "draggable", "spellcheck", "translate", "inputmode", "enterkeyhint", "nonce", "slot", "inert", "charset", "content", "http-equiv", "media", "sizes", "srcset", "imagesrcset", "hreflang", "ping", "download", "crossorigin", "referrerpolicy", "integrity", "loading", "decoding", "fetchpriority", "as", "poster", "preload", "autoplay", "controls", "loop", "muted", "playsinline", "kind", "srclang", "label", "default", "usemap", "ismap", "accept", "accept-charset", "autocomplete", "autocapitalize", "formaction", "formenctype", "formmethod", "formtarget", "minlength", "maxlength", "min", "max", "step", "pattern", "list", "wrap", "cols", "rows", "dirname", "capture", "low", "high", "optimum", "datetime", "cite", "open", "reversed", "start", "width", "height", "align", "valign", "bgcolor", "border", "cellpadding", "cellspacing", "frameborder", "marginheight", "marginwidth", "scrolling", "allow", "allowfullscreen", "sandbox", "srcdoc", "color", "aria-label", "aria-labelledby", "aria-describedby", "aria-controls", "aria-expanded", "aria-haspopup", "aria-hidden", "aria-selected", "aria-checked", "aria-disabled", "aria-current", "aria-live", "aria-atomic", "aria-busy", "aria-pressed", "aria-required", "aria-invalid", "aria-valuemin", "aria-valuemax", "aria-valuenow", "aria-keyshortcuts", "aria-roledescription", "data-id", "data-name", "data-url", "data-href", "data-src", "data-target", "data-toggle", "data-dismiss", "data-value", "data-type", "data-action", "data-page", "data-index", "data-key", "data-role", "data-state", "data-filter", "data-sort", "data-search", "data-original", "data-remote", "data-trigger", "data-placement", "data-container", "data-content", "data-html", "data-offset", "data-slide", "data-slide-to", "data-ride", "data-interval", "data-pause", "data-backdrop", "data-loading-text", "data-count", "data-total", "data-limit", "data-order", "data-format", "data-date", "data-min", "data-max", "data-step", "data-theme", "data-mode", "data-view", "data-layout", "data-template", "data-source", "data-category", "data-tag", "data-label", "data-title", "data-text"};
         for (auto* a : AN) { const char* v = el->get_attr(a); if (v) e.attrs.push_back({a, v}); }
         for (auto& kv : e.attrs) { if (kv.first == "id") e.id = kv.second; if (kv.first == "class") e.cls = kv.second; }
         string t; el->get_text(t); e.text = t.substr(0, 2000);
@@ -1482,6 +1503,7 @@ globalThis.__LB_DIRTY__ = 0;
   function serNode(i, d){
     var s = EL[i]; if(!s || (d || 0) > 200) return "";
     if(s.tag === "#text" || !s.tag) return escText(s._own !== undefined ? s._own : (s.textContent || ""));
+    if(s.tag === "#comment") return "<!--" + escText(s._own !== undefined ? s._own : (s.textContent || "")) + "-->";
     if(s.tag === "#frag") return (s.kids || []).map(function(k){ return serNode(k, (d || 0) + 1); }).join("");
     var tag = s.tag.toLowerCase(), h = "<" + tag, a;
     for(a in s.attrs) if(a !== "data-lb-el") h += " " + a + '="' + escAttr(s.attrs[a]) + '"';
@@ -1622,9 +1644,66 @@ globalThis.__LB_DIRTY__ = 0;
         syncStyle(s); markDirty(); return true;
       }
     });
+    o.nodeType = (s.tag === "#text") ? 3 : ((s.tag === "#frag") ? 11 : ((s.tag === "#comment") ? 8 : 1));
+    o.nodeValue = (s.tag === "#text" || s.tag === "#comment") ? computeText(i, 0) : null;
+    try{ if(globalThis.Element) Object.setPrototypeOf(o, globalThis.Element.prototype); }catch(e){}
+    try{ Object.defineProperty(o, "ownerDocument", {get:function(){ return globalThis.document; }, enumerable:true, configurable:true}); }catch(e){}
+    try{ Object.defineProperty(o, "dataset", {get:function(){
+      if(o._lbds) return o._lbds;
+      function dk(p){ return "data-"+String(p).replace(/[A-Z]/g,function(c){ return "-"+c.toLowerCase(); }); }
+      o._lbds = new Proxy({}, {
+        get:function(t,p){ if(typeof p!=="string") return undefined; var v=s.attrs[dk(p)]; return v===undefined?undefined:v; },
+        set:function(t,p,v){ if(typeof p==="string"){ s.attrs[dk(p)]=String(v); markDirty(); } return true; },
+        has:function(t,p){ return typeof p==="string" && s.attrs[dk(p)]!==undefined; },
+        deleteProperty:function(t,p){ if(typeof p==="string"){ delete s.attrs[dk(p)]; markDirty(); } return true; }
+      });
+      return o._lbds;
+    }, enumerable:true, configurable:true}); }catch(e){}
+    o.getAttributeNames = function(){ return Object.keys(s.attrs); };
+    o.hasAttributes = function(){ return Object.keys(s.attrs).length > 0; };
+    try{ Object.defineProperty(o, "attributes", {get:function(){ return Object.keys(s.attrs).map(function(k){ return {name:k, value:s.attrs[k], nodeName:k, specified:true}; }); }, enumerable:true, configurable:true}); }catch(e){}
+    o.matches = function(sel){ try{ return queryAll(String(sel)).some(function(w){ return w && w._i===i; }); }catch(e){ return false; } };
+    o.closest = function(sel){ var p=i, guard=0; while(p>=0 && guard++<300){ if(matchSimple(p, String(sel))) return wrap(p); p=EL[p].parent; } return null; };
+    o.contains = function(other){ if(!other || other._i===undefined) return false; var p=other._i, guard=0; while(p>=0 && guard++<300){ if(p===i) return true; p=EL[p].parent; } return false; };
+    o.cloneNode = function(deep){
+      function cl(k){
+        var src=EL[k], ni=newNode(src.tag, src._own!==undefined?src._own:(src.tag==="#text"||src.tag==="#comment"?src.textContent:""));
+        if(ni<0) return -1;
+        var ns=EL[ni]; ns.attrs=Object.assign({}, src.attrs); syncFields(ns);
+        if(deep) (src.kids||[]).forEach(function(c){ var cn=cl(c); if(cn>=0) addKid(ni,cn); });
+        return ni;
+      }
+      var r=cl(i); return r>=0?wrap(r):null;
+    };
+    o.dispatchEvent = function(ev){ if(!ev || !ev.type) return false; return lbFire(i, ev, ev.bubbles===true); };
+    o.getBoundingClientRect = function(){ return lbRect(i); };
+    o.getClientRects = function(){ var r=lbRect(i); return (r.width>0 && r.height>0) ? [r] : []; };
+    try{
+      Object.defineProperty(o, "offsetWidth", {get:function(){ return lbRect(i).width; }, configurable:true, enumerable:true});
+      Object.defineProperty(o, "offsetHeight", {get:function(){ return lbRect(i).height; }, configurable:true, enumerable:true});
+      Object.defineProperty(o, "offsetTop", {get:function(){ var r=RECTS ? RECTS[i] : null; return r?r[1]:0; }, configurable:true, enumerable:true});
+      Object.defineProperty(o, "offsetLeft", {get:function(){ var r=RECTS ? RECTS[i] : null; return r?r[0]:0; }, configurable:true, enumerable:true});
+      Object.defineProperty(o, "clientWidth", {get:function(){ return lbRect(i).width; }, configurable:true, enumerable:true});
+      Object.defineProperty(o, "clientHeight", {get:function(){ return lbRect(i).height; }, configurable:true, enumerable:true});
+      Object.defineProperty(o, "scrollWidth", {get:function(){ return lbRect(i).width; }, configurable:true, enumerable:true});
+      Object.defineProperty(o, "scrollHeight", {get:function(){ return lbRect(i).height; }, configurable:true, enumerable:true});
+      function lbElKids(){ return (s.kids||[]).filter(function(k){ return EL[k] && EL[k].tag!=="#text" && EL[k].tag!=="#frag" && EL[k].tag!=="#comment"; }); }
+      Object.defineProperty(o, "childElementCount", {get:function(){ return lbElKids().length; }, configurable:true, enumerable:true});
+      Object.defineProperty(o, "firstElementChild", {get:function(){ var ks=lbElKids(); return ks.length?wrap(ks[0]):null; }, configurable:true, enumerable:true});
+      Object.defineProperty(o, "lastElementChild", {get:function(){ var ks=lbElKids(); return ks.length?wrap(ks[ks.length-1]):null; }, configurable:true, enumerable:true});
+      Object.defineProperty(o, "nextElementSibling", {get:function(){ if(s.parent<0) return null; var pk=EL[s.parent].kids, p2=pk.indexOf(i); for(var q=p2+1;q<pk.length;q++){ var tg=EL[pk[q]].tag; if(tg!=="#text"&&tg!=="#frag"&&tg!=="#comment") return wrap(pk[q]); } return null; }, configurable:true, enumerable:true});
+      Object.defineProperty(o, "previousElementSibling", {get:function(){ if(s.parent<0) return null; var pk=EL[s.parent].kids, p2=pk.indexOf(i); for(var q=p2-1;q>=0;q--){ var tg=EL[pk[q]].tag; if(tg!=="#text"&&tg!=="#frag"&&tg!=="#comment") return wrap(pk[q]); } return null; }, configurable:true, enumerable:true});
+    }catch(e){}
+    o.prepend = function(){ lbSplice(i, 0, arguments); };
+    o.before = function(){ lbSpliceRel(i, -1, arguments); };
+    o.after = function(){ lbSpliceRel(i, 1, arguments); };
+    o.replaceWith = function(){ lbSpliceRel(i, 0, arguments); };
+    o.insertAdjacentHTML = function(pos, html){ lbAdjHtml(i, String(pos||"beforeend").toLowerCase(), String(html||""), null); };
+    o.insertAdjacentElement = function(pos, el){ if(el && el._i!==undefined){ lbAdjHtml(i, String(pos||"beforeend").toLowerCase(), "", el); return el; } return null; };
+    o.scrollIntoView = function(){ var r=RECTS ? RECTS[i] : null; globalThis.__LB_SCROLL__ = String(r ? r[1] : 0); };
     return o;
   }
-  function matchSimple(s, part){
+  function matchSimple(si, part){ var s=EL[si]; if(!s) return false;
     if(!part) return false;
     var i=0, tag="";
     if(part[0]==="*"){ tag="*"; i=1; } else { while(i<part.length && /[A-Za-z0-9_-]/.test(part[i])) i++; tag=part.slice(0,i); }
@@ -1653,24 +1732,75 @@ globalThis.__LB_DIRTY__ = 0;
           if(m[2]==="|=" && !(av===want||av.indexOf(want+"-")===0)) return false;
         } else if(av===undefined) return false;
         i=e+1;
+      } else if(c===":"){
+        var dbl = part[i+1]===":"; if(dbl) i++;
+        var j=i+1; while(j<part.length && /[A-Za-z-]/.test(part[j])) j++;
+        var pn=part.slice(i+1,j).toLowerCase(), parg=null;
+        if(part[j]==="("){ var dep=0, k=j; for(;k<part.length;k++){ if(part[k]==="(") dep++; else if(part[k]===")"){ dep--; if(!dep) break; } } parg=part.slice(j+1,k); j=k+1; }
+        if(dbl){ /* pseudo-element: match the element itself */ }
+        else if(pn==="root"){ if(s.parent>=0) return false; }
+        else if(pn==="empty"){ if(computeText(si,0).replace(/\s+/g,"")!=="") return false; }
+        else if(pn==="checked"){ if(s.attrs.checked===undefined) return false; }
+        else if(pn==="disabled"){ if(s.attrs.disabled===undefined) return false; }
+        else if(pn==="enabled"){ if(s.attrs.disabled!==undefined) return false; }
+        else if(pn==="required"){ if(s.attrs.required===undefined) return false; }
+        else if(pn==="link"){ if(s.tag.toLowerCase()!=="a" || s.attrs.href===undefined) return false; }
+        else if(pn==="visited"||pn==="hover"||pn==="focus"||pn==="active"||pn==="target"){ return false; }
+        else if(pn==="not"){ if(parg && matchSimple(si, parg.trim())) return false; }
+        else if(pn==="is"||pn==="where"){ var okL=false; if(parg){ parg.split(",").forEach(function(x){ if(matchSimple(si,x.trim())) okL=true; }); } if(!okL) return false; }
+        else if(pn==="has"){ var foundH=false; if(parg){ var inner=parg.trim().split(/\s+/).pop(); descendants(si).forEach(function(dj){ if(!foundH && matchSimple(dj, inner)) foundH=true; }); } if(!foundH) return false; }
+        else if(pn==="first-child"||pn==="last-child"||pn==="only-child"||pn==="first-of-type"||pn==="last-of-type"||pn==="only-of-type"||pn==="nth-child"||pn==="nth-of-type"||pn==="nth-last-child"){
+          var pc = s.parent>=0 ? (EL[s.parent].kids||[]).filter(function(x){ return EL[x] && EL[x].tag!=="#text" && EL[x].tag!=="#frag" && EL[x].tag!=="#comment"; }) : [si];
+          if(pn.indexOf("of-type")>=0) pc=pc.filter(function(x){ return EL[x].tag===s.tag; });
+          var pos=pc.indexOf(si)+1; if(pn==="nth-last-child") pos=pc.length-pos+1;
+          if(pn==="first-child"||pn==="first-of-type"){ if(pos!==1) return false; }
+          else if(pn==="last-child"||pn==="last-of-type"){ if(pos!==pc.length) return false; }
+          else if(pn==="only-child"||pn==="only-of-type"){ if(pc.length!==1) return false; }
+          else { var ex=(parg||"").replace(/\s+/g,"").toLowerCase(), hit=false;
+            if(ex==="odd") hit=pos%2===1; else if(ex==="even") hit=pos%2===0;
+            else if(/^-?\d+$/.test(ex)) hit=pos===parseInt(ex,10);
+            else { var mm=ex.match(/^(-?\d*)n([+-]\d+)?$/); if(mm){ var a=(mm[1]===""||mm[1]==="-") ? (mm[1]==="-"?-1:1) : parseInt(mm[1],10); var b=mm[2]?parseInt(mm[2],10):0; if(a===0) hit=pos===b; else { var dd=pos-b; hit=(dd%a===0 && dd/a>=0); } } }
+            if(!hit) return false; }
+        }
+        /* :valid/:invalid and unknown pseudos: approximate as matching */
+        i=j;
       } else return false;
     }
     return true;
   }
-  function matchChain(si, parts){
-    if(!matchSimple(EL[si], parts[parts.length-1])) return false;
-    var anc=EL[si].parent, pi=parts.length-2;
-    while(pi>=0){
-      var found=false;
-      while(anc>=0){ if(matchSimple(EL[anc],parts[pi])){ found=true; anc=EL[anc].parent; break; } anc=EL[anc].parent; }
-      if(!found) return false;
-      pi--;
+  function matchChain(si, steps){
+    function step(idx, pos){
+      if(idx<0 || !EL[idx] || !matchSimple(idx, steps[pos].s)) return false;
+      if(pos===0) return true;
+      var comb=steps[pos].c, np=EL[idx].parent;
+      if(comb===">"){ return np>=0 && step(np,pos-1); }
+      if(comb==="+"){ if(np<0) return false; var pk=EL[np].kids, at=pk.indexOf(idx); for(var q=at-1;q>=0;q--){ var t=EL[pk[q]].tag; if(t!=="#text"&&t!=="#frag"&&t!=="#comment") return step(pk[q],pos-1); } return false; }
+      if(comb==="~"){ if(np<0) return false; var pk2=EL[np].kids, at2=pk2.indexOf(idx); for(var q2=at2-1;q2>=0;q2--){ var t2=EL[pk2[q2]].tag; if(t2!=="#text"&&t2!=="#frag"&&t2!=="#comment"&&step(pk2[q2],pos-1)) return true; } return false; }
+      var anc=np, guard=0; while(anc>=0 && guard++<300){ if(step(anc,pos-1)) return true; anc=EL[anc].parent; } return false;
     }
-    return true;
+    return step(si, steps.length-1);
+  }
+  function lbParseGroup(g){
+    var steps=[], buf="", comb="", depth=0, brk=0, i=0;
+    function flush(){ var t=buf.trim(); if(t){ steps.push({c: steps.length ? (comb||" ") : "", s:t}); } buf=""; comb=""; }
+    while(i<g.length){
+      var ch=g[i];
+      if(depth===0 && brk===0 && (ch===">"||ch==="+"||ch==="~")){ flush(); comb=ch; i++; while(i<g.length && /\s/.test(g[i])) i++; continue; }
+      if(depth===0 && brk===0 && /\s/.test(ch)){ flush(); if(steps.length) comb=" "; i++; while(i<g.length && /\s/.test(g[i])) i++; continue; }
+      if(ch==="(") depth++; else if(ch===")") depth--; else if(ch==="[") brk++; else if(ch==="]") brk--;
+      buf+=ch; i++;
+    }
+    flush(); return steps;
+  }
+  function lbSplitGroups(sel){
+    var out=[], buf="", depth=0, brk=0;
+    for(var i=0;i<sel.length;i++){ var ch=sel[i]; if(ch==="(")depth++; else if(ch===")")depth--; else if(ch==="[")brk++; else if(ch==="]")brk--;
+      if(ch===","&&depth===0&&brk===0){ out.push(buf); buf=""; } else buf+=ch; }
+    if(buf.trim()) out.push(buf); return out;
   }
   function queryAll(sel, within){
-    var cand = (within===undefined||within<0) ? EL.map(function(_,j){ return j; }) : descendants(within);
-    var groups = String(sel).split(",").map(function(g){ return g.trim().split(/\s+/).filter(Boolean); }).filter(function(g){ return g.length; });
+    var cand = (within===undefined||within<0) ? EL.map(function(_,j){ return j; }).filter(function(j){ return j===0||EL[j].parent>=0; }) : descendants(within);
+    var groups = lbSplitGroups(String(sel)).map(lbParseGroup).filter(function(g){ return g.length; });
     var out=[];
     cand.forEach(function(j){ if(EL[j].tag && groups.some(function(g){ return matchChain(j,g); })) out.push(wrap(j)); });
     return out;
@@ -1687,7 +1817,7 @@ globalThis.__LB_DIRTY__ = 0;
     documentElement: wrap(0),
     body: bodyI>=0 ? wrap(bodyI) : null,
     head: headI>=0 ? wrap(headI) : null,
-    getElementById:function(id){ for(var j=0;j<EL.length;j++) if(EL[j].attrs.id===String(id)) return wrap(j); return null; },
+    getElementById:function(id){ for(var j=0;j<EL.length;j++) if((j===0||EL[j].parent>=0)&&EL[j].attrs.id===String(id)) return wrap(j); return null; },
     getElementsByTagName: byTag,
     getElementsByClassName:function(c){ return queryAll("."+String(c).split(/\s+/)[0]); },
     querySelector:function(sel){ var r=queryAll(sel); return r.length?r[0]:null; },
@@ -1699,6 +1829,65 @@ globalThis.__LB_DIRTY__ = 0;
     removeEventListener:function(t,f){ var a=listeners.document[t]||[]; var i=a.indexOf(f); if(i>=0) a.splice(i,1); }
   };
   try { var __lb_t = globalThis.document.title || ""; Object.defineProperty(globalThis.document, "title", {get:function(){ return globalThis.__LB_TIT__ || ""; }, set:function(v){ globalThis.__LB_TIT__ = String(v); globalThis.__LB_DIRTY__ = 1; }, enumerable:true, configurable:true}); globalThis.__LB_TIT__ = __lb_t; } catch(e){}
+  if(typeof globalThis.URL !== "function"){
+    function lbUrlParseAbs(s){
+      var m=String(s).match(/^([A-Za-z][A-Za-z0-9+.-]*):\/\/([^\/:?#]*)([^?#]*)(\?[^#]*)?(#[\s\S]*)?$/);
+      if(!m) return null;
+      var auth=m[2], hostname=auth, port="";
+      if(auth.charAt(0)==="["){ var cbi=auth.indexOf("]"); if(cbi>=0){ hostname=auth.slice(0,cbi+1); if(auth.charAt(cbi+1)===":") port=auth.slice(cbi+2); } }
+      else { var ci=auth.lastIndexOf(":"); if(ci>=0){ hostname=auth.slice(0,ci); port=auth.slice(ci+1); } }
+      var protocol=m[1].toLowerCase()+":", host=hostname+(port?":"+port:"");
+      var pathname=m[3]||"/", search=m[4]||"", hash=m[5]||"";
+      return {protocol:protocol, host:host, hostname:hostname, port:port, pathname:pathname, search:search, hash:hash, origin:protocol+"//"+host, href:protocol+"//"+host+pathname+search+hash};
+    }
+    function lbUrlResolve(u, base){
+      u=String(u==null?"":u);
+      if(/^[A-Za-z][A-Za-z0-9+.-]*:\/\//.test(u)) return u;
+      var bp=base ? lbUrlParseAbs(String(base)) : null;
+      if(!bp) return u;
+      if(u==="") return bp.href;
+      if(u.indexOf("//")===0) return bp.protocol+u;
+      if(u.charAt(0)==="#") return bp.origin+bp.pathname+bp.search+u;
+      if(u.charAt(0)==="?") return bp.origin+bp.pathname+u;
+      var hashPart="", queryPart="";
+      var hi=u.indexOf("#"); if(hi>=0){ hashPart=u.slice(hi); u=u.slice(0,hi); }
+      var qi=u.indexOf("?"); if(qi>=0){ queryPart=u.slice(qi); u=u.slice(0,qi); }
+      if(u.charAt(0)==="/") return bp.origin+u+queryPart+hashPart;
+      var dir=bp.pathname.slice(0,bp.pathname.lastIndexOf("/")+1);
+      var parts=(dir+u).split("/"), out=[];
+      for(var pi=0;pi<parts.length;pi++){ var sg=parts[pi]; if(sg===".."){ if(out.length>1) out.pop(); } else if(sg!==".") out.push(sg); }
+      var joined=out.join("/"); if(joined.charAt(0)!=="/") joined="/"+joined;
+      return bp.origin+joined+queryPart+hashPart;
+    }
+    function LBURLSP(init){
+      this._p=[]; var self=this;
+      function add(k,v){ self._p.push([String(k),String(v)]); }
+      if(typeof init==="string"){ var s2=init.charAt(0)==="?"?init.slice(1):init; s2.split("&").forEach(function(qp){ if(!qp) return; var e=qp.indexOf("="); var k=e>=0?qp.slice(0,e):qp, v=e>=0?qp.slice(e+1):""; try{ add(decodeURIComponent(k.replace(/\+/g," ")), decodeURIComponent(v.replace(/\+/g," "))); }catch(x){ add(k,v); } }); }
+      else if(Array.isArray(init)){ init.forEach(function(qp){ if(qp && qp.length>=2) add(qp[0],qp[1]); }); }
+      else if(init && typeof init==="object"){ for(var kk in init) if(Object.prototype.hasOwnProperty.call(init,kk)) add(kk,init[kk]); }
+    }
+    LBURLSP.prototype.get=function(k){ k=String(k); for(var i=0;i<this._p.length;i++) if(this._p[i][0]===k) return this._p[i][1]; return null; };
+    LBURLSP.prototype.getAll=function(k){ var o=[], kk=String(k); this._p.forEach(function(qp){ if(qp[0]===kk) o.push(qp[1]); }); return o; };
+    LBURLSP.prototype.has=function(k){ return this.get(k)!==null; };
+    LBURLSP.prototype.set=function(k,v){ var f=false, kk=String(k); this._p=this._p.filter(function(qp){ if(qp[0]===kk){ if(!f){ qp[1]=String(v); f=true; return true; } return false; } return true; }); if(!f) this._p.push([kk,String(v)]); };
+    LBURLSP.prototype.append=function(k,v){ this._p.push([String(k),String(v)]); };
+    LBURLSP.prototype.delete=function(k){ var kk=String(k); this._p=this._p.filter(function(qp){ return qp[0]!==kk; }); };
+    LBURLSP.prototype.forEach=function(cb){ var self=this; this._p.forEach(function(qp){ cb(qp[1],qp[0],self); }); };
+    LBURLSP.prototype.toString=function(){ return this._p.map(function(qp){ return encodeURIComponent(qp[0])+"="+encodeURIComponent(qp[1]); }).join("&"); };
+    globalThis.URLSearchParams=LBURLSP;
+    globalThis.URL=function(uin, base){
+      var pr=lbUrlParseAbs(lbUrlResolve(uin, base));
+      if(!pr) throw new Error("Invalid URL: "+uin);
+      this.protocol=pr.protocol; this.host=pr.host; this.hostname=pr.hostname; this.port=pr.port;
+      this.pathname=pr.pathname; this.search=pr.search; this.hash=pr.hash; this.origin=pr.origin; this.href=pr.href;
+      this.searchParams=new LBURLSP(pr.search);
+    };
+    globalThis.URL.prototype.toString=function(){ return this.href; };
+    globalThis.URL.prototype.toJSON=function(){ return this.href; };
+    globalThis.URL.createObjectURL=function(){ return "blob:litebrowser-stub"; };
+    globalThis.URL.revokeObjectURL=function(){};
+    globalThis.URL.canParse=function(uin){ try{ return !!lbUrlParseAbs(lbUrlResolve(uin,"")); }catch(e){ return false; } };
+  }
   var href = globalThis.__LB_URL__ || "";
   function nav(u){ globalThis.__LB_NAV__ = String(u); }
   var loc = {protocol:"", host:"", hostname:"", pathname:"", search:"", hash:"", origin:"", assign:nav, replace:nav, reload:function(){}, toString:function(){ return href; }};
@@ -1706,7 +1895,7 @@ globalThis.__LB_DIRTY__ = 0;
   Object.defineProperty(loc,"href",{get:function(){ return href; }, set:function(v){ href=String(v); nav(v); }, enumerable:true, configurable:true});
   globalThis.location = loc;
   globalThis.window = globalThis; globalThis.self = globalThis;
-  globalThis.navigator = {userAgent:globalThis.__LB_UA__||"", platform:"Linux aarch64", language:"en-US", languages:["en-US","en"], onLine:true};
+  globalThis.navigator = {userAgent:globalThis.__LB_UA__||"", appVersion:String(globalThis.__LB_UA__||"").replace(/^Mozilla\//,""), platform:"Linux aarch64", language:"en-US", languages:["en-US","en"], onLine:true, cookieEnabled:true, hardwareConcurrency:4, maxTouchPoints:0, vendor:"", doNotTrack:null, pdfViewerEnabled:false, webdriver:false};
   globalThis.innerWidth = globalThis.__LB_W__ || 0;
   globalThis.innerHeight = globalThis.__LB_H__ || 0;
   globalThis.setTimeout = function(cb,ms){ return globalThis.__lb_set_timeout(cb,ms); };
@@ -1714,10 +1903,364 @@ globalThis.__LB_DIRTY__ = 0;
   globalThis.clearTimeout = function(id){ return globalThis.__lb_clear_timer(id); };
   globalThis.clearInterval = globalThis.clearTimeout;
   globalThis.alert = function(m){ globalThis.console.log("alert: "+m); };
-  var store = {};
-  globalThis.localStorage = {getItem:function(k){ return k in store ? store[k] : null; }, setItem:function(k,v){ store[String(k)]=String(v); }, removeItem:function(k){ delete store[k]; }, clear:function(){ store={}; }};
+  function lbStore(area){
+    var m = {};
+    try {
+      var raw = globalThis.__lb_storage_get ? (globalThis.__lb_storage_get(area, href||"")||"") : "";
+      raw.split("\n").forEach(function(l){ if(!l) return; var pp=l.split("\t"); if(pp.length>1){ try{ m[decodeURIComponent(pp[0])]=decodeURIComponent(pp.slice(1).join("\t")); }catch(e){ m[pp[0]]=pp.slice(1).join("\t"); } } });
+    } catch(e){}
+    function put(){ try{ var lines=[]; for(var k in m) lines.push(encodeURIComponent(k)+"\t"+encodeURIComponent(m[k])); if(globalThis.__lb_storage_set) globalThis.__lb_storage_set(area, href||"", lines.join("\n")); }catch(e){} }
+    return { getItem:function(k){ k=String(k); return k in m ? m[k] : null; },
+      setItem:function(k,v){ m[String(k)]=String(v); put(); },
+      removeItem:function(k){ delete m[String(k)]; put(); },
+      clear:function(){ m={}; put(); },
+      key:function(i){ var ks=Object.keys(m); return i<ks.length?ks[i]:null; },
+      get length(){ return Object.keys(m).length; } };
+  }
+  globalThis.localStorage = lbStore("local");
+  globalThis.sessionStorage = lbStore("session");
   globalThis.addEventListener = function(t,f){ (listeners.window[t]=listeners.window[t]||[]).push(f); };
   globalThis.removeEventListener = function(t,f){ var a=listeners.window[t]||[]; var i=a.indexOf(f); if(i>=0) a.splice(i,1); };
+  /* ---- Phase 51: geometry / generic events / observers / environment ---- */
+  var RECTS = {}, SCROLLY = 0, VPH = 0;
+  function lbRect(i){
+    var r = RECTS ? RECTS[i] : null;
+    var x = r ? r[0] : 0, y = r ? r[1] : 0, w = r ? r[2] : 0, h = r ? r[3] : 0;
+    var sy = SCROLLY || 0, vy = y - sy;
+    return {x:x, y:vy, left:x, top:vy, right:x+w, bottom:vy+h, width:w, height:h,
+            toJSON:function(){ return {x:x, y:vy, width:w, height:h}; }};
+  }
+  function lbFire(idx, ev, bubbles){
+    if(!ev || !ev.type) return false;
+    if(!ev.target) ev.target = idx>=0 ? wrap(idx) : globalThis.document;
+    if(ev.defaultPrevented===undefined) ev.defaultPrevented=false;
+    if(typeof ev.preventDefault!=="function") ev.preventDefault=function(){ ev.defaultPrevented=true; };
+    if(typeof ev.stopPropagation!=="function") ev.stopPropagation=function(){ ev._lbStop=true; };
+    if(typeof ev.stopImmediatePropagation!=="function") ev.stopImmediatePropagation=function(){ ev._lbStop=true; ev._lbStopI=true; };
+    var p=idx, guard=0;
+    while(p>=0 && guard++<300){
+      var s=EL[p], o=wrap(p); ev.currentTarget=o;
+      var ls=((s._ls && s._ls[ev.type]) || []).slice();
+      for(var li=0; li<ls.length; li++){ try{ ls[li].call(o,ev); }catch(e){ globalThis.console.error(String(e)); } if(ev._lbStopI) break; }
+      if(!ev._lbStopI && s.attrs && s.attrs["on"+ev.type]!==undefined){ try{ new Function("event", s.attrs["on"+ev.type]).call(o,ev); }catch(e){ globalThis.console.error(String(e)); } }
+      if(ev._lbStop || ev._lbStopI || !bubbles) break;
+      p=s.parent;
+    }
+    if(!ev._lbStop && !ev._lbStopI){
+      var dl=(listeners.document[ev.type]||[]).slice();
+      for(var di=0; di<dl.length; di++){ ev.currentTarget=globalThis.document; try{ dl[di].call(globalThis.document,ev); }catch(e){ globalThis.console.error(String(e)); } }
+      var wl=(listeners.window[ev.type]||[]).slice();
+      for(var wi=0; wi<wl.length; wi++){ ev.currentTarget=globalThis; try{ wl[wi].call(globalThis,ev); }catch(e){ globalThis.console.error(String(e)); } }
+      if(idx<0){ var wp=globalThis["on"+ev.type]; if(typeof wp==="function"){ try{ wp.call(globalThis,ev); }catch(e){ globalThis.console.error(String(e)); } } }
+    }
+    ev.currentTarget=null;
+    return !ev.defaultPrevented;
+  }
+  globalThis.__lb_event = function(idx, type){
+    if(idx===undefined||idx===null||idx<0||idx>=EL.length) return {handled:false, prevented:false};
+    var ev={type:String(type), target:wrap(idx), currentTarget:null, bubbles:true, cancelable:true, defaultPrevented:false, _lbStop:false, _lbStopI:false,
+      preventDefault:function(){ ev.defaultPrevented=true; }, stopPropagation:function(){ ev._lbStop=true; },
+      stopImmediatePropagation:function(){ ev._lbStop=true; ev._lbStopI=true; },
+      clientX:0, clientY:0, pageX:0, pageY:0, screenX:0, screenY:0, button:0, buttons:0,
+      key:"", code:"", keyCode:0, which:0, altKey:false, ctrlKey:false, shiftKey:false, metaKey:false, detail:0, relatedTarget:null};
+    lbFire(idx, ev, true);
+    return {handled:true, prevented:ev.defaultPrevented};
+  };
+  globalThis.__lb_setfield = function(i, v, chk, selv){
+    var s=EL[i]; if(!s) return;
+    if(s.tag==="textarea"){ materializeChain(i); s._own=String(v); s.kids=[]; s.textContent=String(v); return; }
+    if(s.tag==="select"){
+      descendants(i).forEach(function(dj){ var ds=EL[dj]; if(ds.tag==="option"){ var ov = ds.attrs.value!==undefined ? ds.attrs.value : computeText(dj,0); if(ov===String(selv)) ds.attrs.selected="selected"; else delete ds.attrs.selected; } });
+      return;
+    }
+    if(s.tag==="input" && (s.attrs.type==="checkbox"||s.attrs.type==="radio")){ if(chk) s.attrs.checked="checked"; else delete s.attrs.checked; }
+    else s.attrs.value=String(v);
+  };
+  globalThis.__lb_formof = function(idx){ var p=EL[idx]?EL[idx].parent:-1, g2=0; while(p>=0 && g2++<300){ if(EL[p].tag==="form") return p; p=EL[p].parent; } return -1; };
+  function lbFragFromArgs(args){
+    var fi=newNode("#frag",""); if(fi<0) return -1;
+    for(var a=0;a<args.length;a++){ var x=args[a];
+      if(typeof x==="string"){ var ti=newNode("#text",x); if(ti>=0) addKid(fi,ti); }
+      else if(x && x._i!==undefined){ detach(x._i); addKid(fi,x._i); }
+    }
+    return fi;
+  }
+  function lbMoveKids(fi, parentI, at){
+    var nk=EL[fi].kids.slice(); EL[fi].kids=[];
+    materializeChain(parentI);
+    nk.forEach(function(k){ EL[k].parent=parentI; });
+    if(at<0 || at>EL[parentI].kids.length) at=EL[parentI].kids.length;
+    EL[parentI].kids.splice.apply(EL[parentI].kids, [at,0].concat(nk));
+  }
+  function lbSplice(i, at, args){ var fi=lbFragFromArgs(args); if(fi>=0){ lbMoveKids(fi,i,at); markDirty(); } }
+  function lbSpliceRel(i, where, args){
+    var s=EL[i]; if(s.parent<0) return;
+    var p=s.parent;
+    var fi=lbFragFromArgs(args); if(fi<0) return;
+    if(where===0){ var at=EL[p].kids.indexOf(i); detach(i); lbMoveKids(fi,p,at); }
+    else { var at2=EL[p].kids.indexOf(i); lbMoveKids(fi,p, where<0?at2:at2+1); }
+    markDirty();
+  }
+  function lbAdjHtml(i, pos, html, elNode){
+    var s=EL[i];
+    function getFrag(){
+      if(elNode && elNode._i!==undefined){ var f1=newNode("#frag",""); if(f1>=0){ detach(elNode._i); addKid(f1,elNode._i); } return f1; }
+      var f2=newNode("#frag",""); if(f2>=0) parseInto(f2, html||""); return f2;
+    }
+    if(pos==="beforeend"){ var f=getFrag(); if(f>=0) lbMoveKids(f,i,-1); markDirty(); return; }
+    if(pos==="afterbegin"){ var f3=getFrag(); if(f3>=0) lbMoveKids(f3,i,0); markDirty(); return; }
+    if(s.parent<0) return;
+    var p=s.parent, at2=EL[p].kids.indexOf(i);
+    var f4=getFrag(); if(f4<0) return;
+    lbMoveKids(f4,p, pos==="beforebegin"?at2:at2+1); markDirty();
+  }
+  var lbIOs = [];
+  function lbIOCheck(force){
+    lbIOs.forEach(function(io){
+      var entries=[];
+      Object.keys(io._obs).forEach(function(k){
+        var idx=+k, inter=false, ratio=0, r=RECTS ? RECTS[idx] : null;
+        if(r){
+          var top=r[1]-(SCROLLY||0), h=r[3];
+          var visTop=Math.max(top,0), visBot=Math.min(top+h, VPH||(top+h));
+          ratio = h>0 ? Math.max(0,visBot-visTop)/h : 0;
+          inter = VPH ? (top+h>0 && top<VPH) : true;
+        } else inter=true;
+        if(inter!==io._obs[k] || (force && inter)){
+          io._obs[k]=inter;
+          entries.push({target:wrap(idx), isIntersecting:inter, intersectionRatio:ratio,
+                        time:(globalThis.performance && globalThis.performance.now) ? globalThis.performance.now() : 0,
+                        boundingClientRect:lbRect(idx), intersectionRect:lbRect(idx), rootBounds:null});
+        }
+      });
+      if(entries.length){ try{ io._cb(entries, io); }catch(e){ globalThis.console.error(String(e)); } }
+    });
+  }
+  globalThis.IntersectionObserver = function(cb, opts){ this._cb = typeof cb==="function" ? cb : function(){}; this._obs={}; this._opts=opts||{}; lbIOs.push(this); };
+  globalThis.IntersectionObserver.prototype.observe = function(el){ if(!el || el._i===undefined) return; this._obs[el._i]=false; setTimeout(function(){ lbIOCheck(true); },0); };
+  globalThis.IntersectionObserver.prototype.unobserve = function(el){ if(el && el._i!==undefined) delete this._obs[el._i]; };
+  globalThis.IntersectionObserver.prototype.disconnect = function(){ this._obs={}; };
+  globalThis.IntersectionObserver.prototype.takeRecords = function(){ return []; };
+  globalThis.ResizeObserver = function(cb){ this._cb = typeof cb==="function" ? cb : function(){}; this._done={}; };
+  globalThis.ResizeObserver.prototype.observe = function(el){ if(!el || el._i===undefined || this._done[el._i]) return; this._done[el._i]=1; var self=this, tgt=el; setTimeout(function(){ try{ self._cb([{target:tgt, contentRect:tgt.getBoundingClientRect?tgt.getBoundingClientRect():{}, borderBoxSize:[], contentBoxSize:[]}], self); }catch(e){} },0); };
+  globalThis.ResizeObserver.prototype.unobserve = function(el){ if(el && el._i!==undefined) delete this._done[el._i]; };
+  globalThis.ResizeObserver.prototype.disconnect = function(){ this._done={}; };
+  globalThis.MutationObserver = function(cb){ this._cb = typeof cb==="function" ? cb : function(){}; this._done={}; };
+  globalThis.MutationObserver.prototype.observe = function(el){ if(!el || el._i===undefined || this._done[el._i]) return; this._done[el._i]=1; var self=this, tgt=el; setTimeout(function(){ try{ self._cb([{type:"childList", target:tgt, addedNodes:[], removedNodes:[], previousSibling:null, nextSibling:null, attributeName:null, oldValue:null}], self); }catch(e){} },0); };
+  globalThis.MutationObserver.prototype.unobserve = function(el){ if(el && el._i!==undefined) delete this._done[el._i]; };
+  globalThis.MutationObserver.prototype.disconnect = function(){ this._done={}; };
+  globalThis.MutationObserver.prototype.takeRecords = function(){ return []; };
+  globalThis.__lb_setrects = function(map, scrollY, vph){
+    RECTS = map || {};
+    var ns = parseInt(scrollY,10)||0;
+    if(vph) VPH = parseInt(vph,10)||0;
+    if(ns !== (SCROLLY||0)){
+      SCROLLY = ns; globalThis.scrollY=ns; globalThis.pageYOffset=ns; globalThis.scrollX=0; globalThis.pageXOffset=0;
+      var sev={type:"scroll", target:globalThis, bubbles:false, preventDefault:function(){}, stopPropagation:function(){}};
+      (listeners.window.scroll||[]).slice().forEach(function(f){ try{ f.call(globalThis,sev); }catch(e){ globalThis.console.error(String(e)); } });
+      if(typeof globalThis.onscroll==="function"){ try{ globalThis.onscroll.call(globalThis,sev); }catch(e){} }
+    }
+    lbIOCheck(false);
+  };
+  function lbEvCtor(type, opts){
+    this.type=String(type); opts=opts||{};
+    this.bubbles=!!opts.bubbles; this.cancelable=!!opts.cancelable; this.composed=!!opts.composed;
+    this.defaultPrevented=false; this.target=null; this.currentTarget=null; this.eventPhase=0;
+    this.timeStamp = Date.now ? Date.now() : 0;
+    for(var k in opts){ if(!(k in this)){ try{ this[k]=opts[k]; }catch(e){} } }
+  }
+  lbEvCtor.prototype.preventDefault=function(){ this.defaultPrevented=true; };
+  lbEvCtor.prototype.stopPropagation=function(){ this._lbStop=true; };
+  lbEvCtor.prototype.stopImmediatePropagation=function(){ this._lbStop=true; this._lbStopI=true; };
+  globalThis.Event = lbEvCtor;
+  function lbSubEv(type, opts){ lbEvCtor.call(this, type, opts); }
+  lbSubEv.prototype = Object.create(lbEvCtor.prototype); lbSubEv.prototype.constructor = lbSubEv;
+  globalThis.UIEvent=lbSubEv; globalThis.MouseEvent=lbSubEv; globalThis.PointerEvent=lbSubEv;
+  globalThis.KeyboardEvent=lbSubEv; globalThis.FocusEvent=lbSubEv; globalThis.InputEvent=lbSubEv; globalThis.WheelEvent=lbSubEv;
+  globalThis.CustomEvent = function(type, opts){ lbEvCtor.call(this, type, opts); this.detail=(opts && ("detail" in opts)) ? opts.detail : null; };
+  globalThis.CustomEvent.prototype = Object.create(lbEvCtor.prototype); globalThis.CustomEvent.prototype.constructor = globalThis.CustomEvent;
+  globalThis.Node=function(){}; globalThis.Element=function(){}; globalThis.HTMLElement=function(){};
+  globalThis.Text=function(){}; globalThis.Comment=function(){}; globalThis.DocumentFragment=function(){};
+  [["ELEMENT_NODE",1],["TEXT_NODE",3],["COMMENT_NODE",8],["DOCUMENT_FRAGMENT_NODE",11],["DOCUMENT_NODE",9]].forEach(function(pr){
+    try{ globalThis.Node[pr[0]]=pr[1]; globalThis.Node.prototype[pr[0]]=pr[1]; }catch(e){}
+  });
+  EL.forEach(function(sv){ if(sv._w){ try{ Object.setPrototypeOf(sv._w, globalThis.Element.prototype); }catch(e){} } });
+  if(!globalThis.performance) globalThis.performance={now:function(){ return Date.now?Date.now():0; }, timeOrigin:0, timing:{}, navigation:{type:0, redirectCount:0}};
+  else if(!globalThis.performance.now) globalThis.performance.now=function(){ return Date.now?Date.now():0; };
+  globalThis.requestAnimationFrame=function(cb){ return setTimeout(function(){ try{ cb(globalThis.performance.now()); }catch(e){} },16); };
+  globalThis.cancelAnimationFrame=function(id){ clearTimeout(id); };
+  if(!globalThis.queueMicrotask) globalThis.queueMicrotask=function(f){ Promise.resolve().then(function(){ f(); }); };
+  globalThis.matchMedia=function(q){
+    q=String(q); var m=false;
+    var mm=q.match(/min-width\s*:\s*(\d+)px/); if(mm) m=(globalThis.innerWidth||0)>=parseInt(mm[1],10);
+    var mx=q.match(/max-width\s*:\s*(\d+)px/); if(mx) m=(globalThis.innerWidth||0)<=parseInt(mx[1],10);
+    return {matches:m, media:q, onchange:null, addEventListener:function(){}, removeEventListener:function(){}, addListener:function(){}, removeListener:function(){}, dispatchEvent:function(){ return false; }};
+  };
+  globalThis.getComputedStyle=function(el){
+    var st=(el && el.style) ? el.style : {};
+    return new Proxy({}, { get:function(t,p){
+      if(p==="getPropertyValue") return function(n){ try{ return st.getPropertyValue ? st.getPropertyValue(n) : (st[String(n)]||""); }catch(e){ return ""; } };
+      if(p==="cssText") return st.cssText||"";
+      if(typeof p==="string"){ try{ var v=st[p]; return v===undefined?"":v; }catch(e){ return ""; } }
+      return undefined;
+    }});
+  };
+  function lbSetPath(u){
+    if(!u) return;
+    try{ var uu=new URL(String(u), href); href=uu.href; loc.pathname=uu.pathname; loc.search=uu.search; loc.hash=uu.hash; loc.host=uu.host; loc.hostname=uu.hostname; loc.protocol=uu.protocol; loc.origin=uu.origin; }catch(e){}
+  }
+  globalThis.scrollTo=function(x,y){ var yy=0; if(x && typeof x==="object") yy=(x.top!==undefined?x.top:(x.y||0)); else yy=(y===undefined?x:y); globalThis.__LB_SCROLL__=String(parseInt(yy,10)||0); };
+  globalThis.scrollBy=function(x,y){ var yy=0; if(x && typeof x==="object") yy=(x.top||0); else yy=(y||0); globalThis.__LB_SCROLL__=String((parseInt(SCROLLY,10)||0)+(parseInt(yy,10)||0)); };
+  globalThis.scroll=globalThis.scrollTo;
+  globalThis.outerWidth=globalThis.__LB_W__||0; globalThis.outerHeight=globalThis.__LB_H__||0;
+  globalThis.devicePixelRatio=1; globalThis.scrollX=0; globalThis.scrollY=0; globalThis.pageXOffset=0; globalThis.pageYOffset=0;
+  globalThis.screen={width:globalThis.__LB_W__||800, height:globalThis.__LB_H__||600, availWidth:globalThis.__LB_W__||800, availHeight:globalThis.__LB_H__||600, colorDepth:24, pixelDepth:24};
+  globalThis.visualViewport={width:globalThis.innerWidth||0, height:globalThis.innerHeight||0, scale:1, offsetLeft:0, offsetTop:0, pageLeft:0, pageTop:0, addEventListener:function(){}, removeEventListener:function(){}};
+  globalThis.history={length:1, state:null, scrollRestoration:"auto",
+    pushState:function(st,t,u){ this.state=st; lbSetPath(u); },
+    replaceState:function(st,t,u){ this.state=st; lbSetPath(u); },
+    back:function(){}, forward:function(){}, go:function(){}};
+  function lbResolveUrl(u){
+    u=String(u===undefined||u===null?"":u);
+    try{ return new URL(u, href).href; }catch(e){}
+    if(/^https?:\/\//i.test(u)) return u;
+    var m=String(href||"").match(/^(https?:\/\/[^/?#]+)/i); var org=m?m[1]:"";
+    if(u.indexOf("//")===0) return (String(href||"").indexOf("https:")===0?"https:":"http:")+u;
+    if(u.charAt(0)==="/") return org+u;
+    if(org){ var path=String(href||"").slice(org.length).split(/[?#]/)[0]; var dir=path.slice(0,path.lastIndexOf("/")+1); return org+dir+u; }
+    return u;
+  }
+  document.readyState="complete"; document.visibilityState="visible"; document.hidden=false;
+  document.characterSet="UTF-8"; document.compatMode="CSS1Compat"; document.defaultView=globalThis;
+  document.hasFocus=function(){ return true; };
+  document.implementation={hasFeature:function(){ return true; }, createHTMLDocument:function(){ return document; }};
+  document.createEvent=function(t){ return new globalThis.Event(String(t||"event").toLowerCase(), {bubbles:true, cancelable:true}); };
+  document.execCommand=function(){ return false; };
+  document.getSelection=function(){ return {toString:function(){ return ""; }, rangeCount:0, anchorNode:null, focusNode:null, removeAllRanges:function(){}, addRange:function(){}, collapse:function(){}, getRangeAt:function(){ return null; }}; };
+  document.createComment=function(t){ var ni=newNode("#comment", String(t||"")); return ni>=0?wrap(ni):null; };
+  document.getElementsByName=function(n){ var out=[]; EL.forEach(function(sv,j){ if(sv.attrs && sv.attrs.name===String(n)) out.push(wrap(j)); }); return out; };
+  document.elementFromPoint=function(x,y){
+    var px=parseFloat(x)||0, py=(parseFloat(y)||0)+(SCROLLY||0), best=-1, bestArea=Infinity;
+    for(var k in RECTS){ var r=RECTS[k]; if(px>=r[0] && px<r[0]+r[2] && py>=r[1] && py<r[1]+r[3]){ var a=r[2]*r[3]; if(a<bestArea){ bestArea=a; best=+k; } } }
+    return best>=0 ? wrap(best) : null;
+  };
+  document.elementsFromPoint=function(x,y){
+    var px=parseFloat(x)||0, py=(parseFloat(y)||0)+(SCROLLY||0), hits=[];
+    for(var k in RECTS){ var r=RECTS[k]; if(px>=r[0] && px<r[0]+r[2] && py>=r[1] && py<r[1]+r[3]) hits.push([r[2]*r[3], +k]); }
+    hits.sort(function(a2,b2){ return a2[0]-b2[0]; });
+    return hits.map(function(h){ return wrap(h[1]); });
+  };
+  try{ Object.defineProperty(document, "cookie", {get:function(){ try{ return globalThis.__lb_cookie_get ? (globalThis.__lb_cookie_get(loc.hostname||"")||"") : ""; }catch(e){ return ""; } }, set:function(v){ try{ if(globalThis.__lb_cookie_set) globalThis.__lb_cookie_set(loc.hostname||"", String(v)); }catch(e){} }, enumerable:true, configurable:true}); }catch(e){}
+  /* ---- Phase 53: fetch + XMLHttpRequest (synchronous native below) ---- */
+  globalThis.Headers = function(init){
+    this._m={};
+    if(init){
+      if(Array.isArray(init)){ for(var i=0;i<init.length;i++) if(init[i] && init[i].length>=2) this._m[String(init[i][0]).toLowerCase()]=String(init[i][1]); }
+      else if(typeof init==="object"){ for(var k in init) this._m[String(k).toLowerCase()]=String(init[k]); }
+    }
+  };
+  globalThis.Headers.prototype.get=function(k){ var v=this._m[String(k).toLowerCase()]; return v===undefined?null:v; };
+  globalThis.Headers.prototype.set=function(k,v){ this._m[String(k).toLowerCase()]=String(v); };
+  globalThis.Headers.prototype.append=function(k,v){ this._m[String(k).toLowerCase()]=String(v); };
+  globalThis.Headers.prototype.has=function(k){ return this._m[String(k).toLowerCase()]!==undefined; };
+  globalThis.Headers.prototype.delete=function(k){ delete this._m[String(k).toLowerCase()]; };
+  globalThis.Headers.prototype.forEach=function(cb){ for(var k in this._m) cb(this._m[k], k, this._m); };
+  function lbObjToHeaders(h){
+    var o={}; if(!h) return o;
+    if(h._m && typeof h.forEach==="function"){ h.forEach(function(v,k){ o[k]=v; }); return o; }
+    if(Array.isArray(h)){ for(var i=0;i<h.length;i++) if(h[i] && h[i].length>=2) o[String(h[i][0])]=String(h[i][1]); return o; }
+    if(typeof h==="object"){ for(var k2 in h) o[k2]=h[k2]; }
+    return o;
+  }
+  globalThis.Request = function(input, opts){
+    opts=opts||{};
+    this.url = (input && typeof input==="object") ? String(input.url||"") : String(input||"");
+    this.method = String(opts.method || (input && input.method) || "GET").toUpperCase();
+    this.headers = new globalThis.Headers(opts.headers || (input && typeof input==="object" ? input.headers : null));
+    this.body = (opts.body!==undefined && opts.body!==null) ? opts.body : ((input && typeof input==="object") ? input.body : null);
+  };
+  globalThis.Response = function(body, opts){
+    opts=opts||{};
+    this._body = (body===undefined||body===null) ? "" : String(body);
+    this.status = opts.status!==undefined ? opts.status : 200;
+    this.ok = this.status>=200 && this.status<300;
+    this.statusText = opts.statusText||""; this.type="default"; this.url=""; this.redirected=false;
+    this.headers = new globalThis.Headers(opts.headers);
+  };
+  globalThis.Response.prototype.text=function(){ return Promise.resolve(this._body); };
+  globalThis.Response.prototype.json=function(){ var b=this._body; return Promise.resolve().then(function(){ return JSON.parse(b); }); };
+  globalThis.Response.prototype.arrayBuffer=function(){ var b=this._body, ab=new ArrayBuffer(b.length), vx=new Uint8Array(ab); for(var i=0;i<b.length;i++) vx[i]=b.charCodeAt(i)&255; return Promise.resolve(ab); };
+  globalThis.fetch = function(input, opts){
+    opts=opts||{};
+    var url="", method=opts.method||"GET", body=(opts.body!==undefined&&opts.body!==null)?String(opts.body):"", ct="", accept="";
+    if(input && typeof input==="object"){
+      url=String(input.url||"");
+      if(!opts.method && input.method) method=input.method;
+      if(body==="" && input.body!==undefined && input.body!==null){ try{ body=String(input.body); }catch(e){} }
+    } else url=String(input||"");
+    url=lbResolveUrl(url); method=String(method||"GET").toUpperCase();
+    var hdrs=lbObjToHeaders(opts.headers || (input && typeof input==="object" ? input.headers : null));
+    for(var hk in hdrs){ var lk=String(hk).toLowerCase(); if(lk==="content-type") ct=String(hdrs[hk]); else if(lk==="accept") accept=String(hdrs[hk]); }
+    if(typeof globalThis.__lb_http!=="function") return Promise.reject(new Error("fetch unavailable"));
+    var raw=""; try{ raw=globalThis.__lb_http(method, url, body, ct, accept)||""; }catch(e){ return Promise.reject(e); }
+    var r={}; try{ r=JSON.parse(raw); }catch(e){ r={status:0, body:"", ctype:"", url:url}; }
+    var bdy=(r.body!==undefined && r.body!==null) ? String(r.body) : "";
+    var hmap={}; if(r.ctype) hmap["content-type"]=String(r.ctype);
+    var resp={ ok:(r.status>=200 && r.status<300), status:r.status||0, statusText:"", type:"basic", url:r.url||url, redirected:false,
+      headers:{ get:function(k){ var v=hmap[String(k).toLowerCase()]; return v===undefined?null:v; },
+                has:function(k){ return hmap[String(k).toLowerCase()]!==undefined; },
+                forEach:function(cb){ for(var kk in hmap) cb(hmap[kk], kk, hmap); } },
+      text:function(){ return Promise.resolve(bdy); },
+      json:function(){ return Promise.resolve().then(function(){ return JSON.parse(bdy); }); },
+      arrayBuffer:function(){ var ab=new ArrayBuffer(bdy.length), vx=new Uint8Array(ab); for(var i=0;i<bdy.length;i++) vx[i]=bdy.charCodeAt(i)&255; return Promise.resolve(ab); },
+      blob:function(){ return Promise.resolve({size:bdy.length, type:String(r.ctype||""), text:function(){ return Promise.resolve(bdy); }}); },
+      clone:function(){ return resp; } };
+    return Promise.resolve(resp);
+  };
+  globalThis.XMLHttpRequest = function(){
+    this.readyState=0; this.status=0; this.statusText=""; this.responseText=""; this.response="";
+    this.responseType=""; this.responseURL=""; this.timeout=0; this.withCredentials=false;
+    this._m="GET"; this._u=""; this._h={}; this._rh=null; this._ls={};
+    this.onreadystatechange=null; this.onload=null; this.onerror=null; this.onloadend=null; this.ontimeout=null; this.onabort=null; this.onprogress=null;
+  };
+  (function(){
+    var P=globalThis.XMLHttpRequest.prototype, C=globalThis.XMLHttpRequest;
+    C.UNSENT=0; C.OPENED=1; C.HEADERS_RECEIVED=2; C.LOADING=3; C.DONE=4;
+    P.UNSENT=0; P.OPENED=1; P.HEADERS_RECEIVED=2; P.LOADING=3; P.DONE=4;
+    function fire(self, type){
+      var ev={type:type, target:self, currentTarget:self, bubbles:false, cancelable:false, defaultPrevented:false,
+              preventDefault:function(){}, stopPropagation:function(){}};
+      (self._ls[type]||[]).slice().forEach(function(f){ try{ f.call(self,ev); }catch(e){} });
+      var prop=self["on"+type]; if(typeof prop==="function"){ try{ prop.call(self,ev); }catch(e){} }
+      var rs=self["onreadystatechange"]; if(type==="readystatechange" && typeof rs==="function"){ try{ rs.call(self,ev); }catch(e){} }
+    }
+    P.open=function(m,u){ this._m=String(m||"GET").toUpperCase(); this._u=lbResolveUrl(u||""); this.readyState=1; fire(this,"readystatechange"); };
+    P.setRequestHeader=function(k,v){ this._h[String(k).toLowerCase()]=String(v); };
+    P.getResponseHeader=function(k){ return (this._rh && this._rh[String(k).toLowerCase()]!==undefined) ? this._rh[String(k).toLowerCase()] : null; };
+    P.getAllResponseHeaders=function(){ var s2=""; if(this._rh){ for(var k in this._rh) s2+=k+": "+this._rh[k]+"\r\n"; } return s2; };
+    P.addEventListener=function(t,f){ (this._ls[String(t)]=this._ls[String(t)]||[]).push(f); };
+    P.removeEventListener=function(t,f){ var a=this._ls[String(t)]; if(a){ var p2=a.indexOf(f); if(p2>=0) a.splice(p2,1); } };
+    P.dispatchEvent=function(ev){ if(ev && ev.type){ if(!ev.target) ev.target=this; fire(this, ev.type); return !ev.defaultPrevented; } return false; };
+    P.abort=function(){ this.readyState=0; };
+    P.overrideMimeType=function(){};
+    P.send=function(body){
+      var bd=(body!==undefined && body!==null) ? String(body) : "";
+      if(typeof globalThis.__lb_http!=="function"){ this.readyState=4; fire(this,"readystatechange"); fire(this,"error"); fire(this,"loadend"); return; }
+      this.readyState=2; fire(this,"readystatechange");
+      this.readyState=3; fire(this,"readystatechange");
+      var raw=""; try{ raw=globalThis.__lb_http(this._m, this._u, bd, this._h["content-type"]||"", this._h["accept"]||"")||""; }
+      catch(e){ this.readyState=4; fire(this,"readystatechange"); fire(this,"error"); fire(this,"loadend"); return; }
+      var r={}; try{ r=JSON.parse(raw); }catch(e){ r={status:0, body:""}; }
+      this.status=r.status||0; this.statusText="";
+      this.responseText=(r.body!==undefined && r.body!==null) ? String(r.body) : "";
+      this.responseURL=r.url||this._u;
+      this._rh={}; if(r.ctype) this._rh["content-type"]=String(r.ctype);
+      if(this.responseType==="json"){ try{ this.response=JSON.parse(this.responseText); }catch(e){ this.response=null; } }
+      else if(this.responseType==="arraybuffer"){ var ab=new ArrayBuffer(this.responseText.length), vx=new Uint8Array(ab); for(var i=0;i<this.responseText.length;i++) vx[i]=this.responseText.charCodeAt(i)&255; this.response=ab; }
+      else this.response=this.responseText;
+      this.readyState=4; fire(this,"readystatechange"); fire(this,"load"); fire(this,"loadend");
+    };
+  })();
   globalThis.__lb_dispatch = function(type){
     var ev = {type:type, target:globalThis.document, bubbles:false, preventDefault:function(){}, stopPropagation:function(){}};
     (listeners.window[type]||[]).slice().forEach(function(f){ try{ f(ev); }catch(e){ globalThis.console.error(String(e)); } });
@@ -1750,10 +2293,32 @@ globalThis.__LB_DIRTY__ = 0;
   };
 })();
 )LBJS";
+static bool js_drain_jobs(JsPage* p) {
+    if (!p || !p->ctx) return false;
+    JSRuntime* rt = JS_GetRuntime(p->ctx);
+    if (!rt) return false;
+    bool ran = false;
+    int guard = 0;
+    while (guard++ < 1000) {
+        JSContext* job_ctx = nullptr;
+        int r = JS_ExecutePendingJob(rt, &job_ctx);
+        if (r > 0) { ran = true; continue; }
+        if (r < 0) {
+            JSContext* c = job_ctx ? job_ctx : p->ctx;
+            JSValue exc = JS_GetException(c);
+            js_append_log(p, "error: promise: " + js_str(c, exc));
+            JS_FreeValue(c, exc);
+            p->errors++;
+        }
+        break;
+    }
+    return ran;
+}
 static bool js_eval(JsPage* p, const string& code, const string& name) {
     JSValue v = JS_Eval(p->ctx, code.c_str(), code.size(), name.c_str(), JS_EVAL_TYPE_GLOBAL);
     if (JS_IsException(v)) { js_report(p, name); JS_FreeValue(p->ctx, v); return false; }
     JS_FreeValue(p->ctx, v);
+    js_drain_jobs(p);
     return true;
 }
 static void js_dispatch(JsPage* p, const char* type) {
@@ -1768,10 +2333,12 @@ static void js_dispatch(JsPage* p, const char* type) {
     }
     JS_FreeValue(p->ctx, f);
     JS_FreeValue(p->ctx, g);
+    js_drain_jobs(p);
 }
 static void js_pump(JsPage* p) {
     long long end = std::min(now_ms() + 1500, p->deadline ? p->deadline : now_ms() + 1500);
     int calls = 0;
+    js_drain_jobs(p);
     while (!p->timers.empty() && calls < 100) {
         if (js_deadline_hit(p) || now_ms() >= end) break;
         size_t best = 0;
@@ -1784,6 +2351,7 @@ static void js_pump(JsPage* p) {
             JSValue r = JS_Call(p->ctx, t.cb, JS_UNDEFINED, 0, nullptr);
             if (JS_IsException(r)) js_report(p, "timer");
             JS_FreeValue(p->ctx, r);
+            js_drain_jobs(p);
         } else {
             JSValue cb = t.cb;
             p->timers.erase(p->timers.begin() + (long)best);
@@ -1791,10 +2359,118 @@ static void js_pump(JsPage* p) {
             JS_FreeValue(p->ctx, cb);
             if (JS_IsException(r)) js_report(p, "timer");
             JS_FreeValue(p->ctx, r);
+            js_drain_jobs(p);
         }
         calls++;
     }
 }
+static string lb_hash_key(const string& area, const string& url) {
+    string origin = url;
+    size_t pp = url.find("://");
+    if (pp != string::npos) { size_t slash = url.find('/', pp + 3); origin = slash == string::npos ? url : url.substr(0, slash); }
+    size_t h = 5381; string k = area + "|" + origin;
+    for (unsigned char c : k) h = h * 33 + c;
+    char buf[32]; snprintf(buf, sizeof buf, "%08x", (unsigned)h);
+    return string(buf);
+}
+static string lb_read_file(const string& path) {
+    FILE* f = fopen(path.c_str(), "rb"); if (!f) return "";
+    string o; char buf[4096]; size_t n;
+    while ((n = fread(buf, 1, sizeof buf, f)) > 0) o.append(buf, n);
+    fclose(f); return o;
+}
+static bool lb_write_file(const string& path, const string& data) {
+    FILE* f = fopen(path.c_str(), "wb"); if (!f) return false;
+    fwrite(data.data(), 1, data.size(), f); fclose(f); return true;
+}
+// Synchronous HTTP for fetch()/XHR. Returns a JSON string: {status,url,ctype,body}.
+// NOTE: this blocks the calling thread (worker on load, main thread on click/timer) for up to ~20s.
+static JSValue js_http(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
+    JsPage* pg = (JsPage*)JS_GetContextOpaque(ctx);
+    string method = argc > 0 ? js_str(ctx, argv[0]) : "GET";
+    string url = argc > 1 ? js_str(ctx, argv[1]) : "";
+    string body = argc > 2 ? js_str(ctx, argv[2]) : "";
+    string ct = argc > 3 ? js_str(ctx, argv[3]) : "";
+    string accept = argc > 4 ? js_str(ctx, argv[4]) : "";
+    long long saved_deadline = pg ? pg->deadline : 0;
+    if (pg) pg->deadline = 0;   // the interrupt deadline must not abort the script right after a slow fetch
+    string out, final_url, ctype, err; long status = 0;
+    const string* postp = body.empty() ? nullptr : &body;
+    const string* ctp = ct.empty() ? nullptr : &ct;
+    http_get(url, out, &final_url, &ctype, 256u * 1024, 20, pg ? pg->gen : 0, &err, postp, ctp, &status, accept.empty() ? nullptr : accept.c_str());
+    if (pg && saved_deadline) pg->deadline = now_ms() + 5000;
+    string j = "{\"status\":" + std::to_string(status) + ",\"url\":" + js_quote(final_url) +
+               ",\"ctype\":" + js_quote(ctype) + ",\"body\":" + js_quote(out) + "}";
+    return JS_NewString(ctx, j.c_str());
+}
+static JSValue js_storage_get(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
+    string area = argc > 0 ? js_str(ctx, argv[0]) : "local";
+    string url = argc > 1 ? js_str(ctx, argv[1]) : "";
+    return JS_NewString(ctx, lb_read_file(g_dir + "/jsstore-" + lb_hash_key(area, url) + ".dat").c_str());
+}
+static JSValue js_storage_set(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
+    string area = argc > 0 ? js_str(ctx, argv[0]) : "local";
+    string url = argc > 1 ? js_str(ctx, argv[1]) : "";
+    string data = argc > 2 ? js_str(ctx, argv[2]) : "";
+    lb_write_file(g_dir + "/jsstore-" + lb_hash_key(area, url) + ".dat", data);
+    return JS_UNDEFINED;
+}
+static JSValue js_cookie_get(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
+    string host = argc ? js_str(ctx, argv[0]) : "";
+    string data = lb_read_file(g_cookie_path);
+    string out; size_t pos = 0;
+    while (pos <= data.size()) {
+        size_t eol = data.find('\n', pos); if (eol == string::npos) eol = data.size();
+        string line = data.substr(pos, eol - pos); pos = eol + 1;
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line.empty() || line[0] == '#') { if (eol >= data.size()) break; continue; }
+        vector<string> f; size_t fp = 0;
+        while (true) { size_t tab = line.find('\t', fp); if (tab == string::npos) { f.push_back(line.substr(fp)); break; } f.push_back(line.substr(fp, tab - fp)); fp = tab + 1; }
+        if (f.size() >= 7) {
+            string dom = f[0]; if (!dom.empty() && dom[0] == '.') dom = dom.substr(1);
+            bool match = host == dom || (host.size() > dom.size() && host.compare(host.size() - dom.size(), dom.size(), dom) == 0);
+            if (match) { if (!out.empty()) out += "; "; out += f[5] + "=" + f[6]; }
+        }
+        if (eol >= data.size()) break;
+    }
+    return JS_NewString(ctx, out.c_str());
+}
+static JSValue js_cookie_set(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
+    if (argc < 2) return JS_UNDEFINED;
+    string host = js_str(ctx, argv[0]);
+    string pair = js_str(ctx, argv[1]);
+    size_t semi = pair.find(';');
+    string nv = semi == string::npos ? pair : pair.substr(0, semi);
+    size_t b = nv.find_first_not_of(" \t");
+    if (b == string::npos || host.empty()) return JS_UNDEFINED;
+    size_t e = nv.find_last_not_of(" \t");
+    nv = nv.substr(b, e - b + 1);
+    size_t eq = nv.find('=');
+    string name = eq == string::npos ? nv : nv.substr(0, eq);
+    string value = eq == string::npos ? "" : nv.substr(eq + 1);
+    if (name.empty()) return JS_UNDEFINED;
+    string data = lb_read_file(g_cookie_path);
+    string out; bool replaced = false; size_t pos = 0;
+    while (pos <= data.size()) {
+        size_t eol = data.find('\n', pos); if (eol == string::npos) eol = data.size();
+        string line = data.substr(pos, eol - pos);
+        while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
+        pos = eol + 1;
+        if (line.empty()) continue;
+        vector<string> f; size_t fp = 0;
+        while (true) { size_t tab = line.find('\t', fp); if (tab == string::npos) { f.push_back(line.substr(fp)); break; } f.push_back(line.substr(fp, tab - fp)); fp = tab + 1; }
+        bool same = f.size() >= 6 && f[5] == name;
+        if (same) { string dom = f[0]; if (!dom.empty() && dom[0] == '.') dom = dom.substr(1); same = (dom == host); }
+        if (same && !replaced) { out += host + "\tTRUE\t/\tFALSE\t4102444800\t" + name + "\t" + value + "\n"; replaced = true; }
+        else out += line + "\n";
+        if (eol >= data.size()) break;
+    }
+    if (!replaced) out += host + "\tTRUE\t/\tFALSE\t4102444800\t" + name + "\t" + value + "\n";
+    if (g_curl && g_cookies_on) { string cl = host + "\tTRUE\t/\tFALSE\t4102444800\t" + name + "\t" + value; curl_easy_setopt(g_curl, CURLOPT_COOKIELIST, cl.c_str()); }
+    lb_write_file(g_cookie_path, out);
+    return JS_UNDEFINED;
+}
+static void js_push_rects(JsPage* p, const vector<std::pair<int, Rect>>& rects, int scroll_y, int viewport_h);
 static void run_page_scripts(const vector<JsScript>& scripts, litehtml::document::ptr doc, const string& url, const string& title, int pw, int ph, int gen, int& errors_out, string& log_out, string& nav_out, string& html_out, string& title_out, JsPage** page_out) {
     JsPage* page_ptr = new JsPage;
     JsPage& page = *page_ptr; page.gen = gen;
@@ -1822,8 +2498,13 @@ static void run_page_scripts(const vector<JsScript>& scripts, litehtml::document
         JS_CFUNC_DEF("__lb_set_timeout", 2, js_set_timeout),
         JS_CFUNC_DEF("__lb_set_interval", 2, js_set_interval),
         JS_CFUNC_DEF("__lb_clear_timer", 1, js_clear_timer),
+        JS_CFUNC_DEF("__lb_http", 5, js_http),
+        JS_CFUNC_DEF("__lb_storage_get", 2, js_storage_get),
+        JS_CFUNC_DEF("__lb_storage_set", 3, js_storage_set),
+        JS_CFUNC_DEF("__lb_cookie_get", 1, js_cookie_get),
+        JS_CFUNC_DEF("__lb_cookie_set", 2, js_cookie_set),
     };
-    JS_SetPropertyFunctionList(page.ctx, global, timer_funcs, 3);
+    JS_SetPropertyFunctionList(page.ctx, global, timer_funcs, 8);
     JS_SetPropertyStr(page.ctx, global, "__LB_URL__", JS_NewString(page.ctx, url.c_str()));
     JS_SetPropertyStr(page.ctx, global, "__LB_TITLE__", JS_NewString(page.ctx, title.c_str()));
     JS_SetPropertyStr(page.ctx, global, "__LB_UA__", JS_NewString(page.ctx, g_ua.c_str()));
@@ -1832,6 +2513,20 @@ static void run_page_scripts(const vector<JsScript>& scripts, litehtml::document
     JS_SetPropertyStr(page.ctx, global, "__LB_NAV__", JS_NewString(page.ctx, ""));
     JS_FreeValue(page.ctx, global);
     js_eval(&page, js_elements_js(doc) + string(JS_BOOTSTRAP), "litebrowser-bootstrap");
+    {
+        vector<std::pair<int, Rect>> lb_init_rects;
+        int lb_n = 0;
+        std::function<void(const litehtml::element::ptr&)> lb_rw = [&](const litehtml::element::ptr& e) {
+            if (!e) return;
+            int my_idx = lb_n++;
+            if (my_idx < 2000) {
+                try { auto pp = e->get_placement(); if (pp.width > 0 && pp.height > 0) lb_init_rects.push_back({my_idx, Rect{pp.x, pp.y, pp.width, pp.height}}); } catch (...) {}
+            }
+            for (auto& c : e->children()) lb_rw(c);
+        };
+        if (doc && doc->root()) lb_rw(doc->root());
+        js_push_rects(&page, lb_init_rects, 0, ph);
+    }
     for (auto& s : scripts) {
         if (js_deadline_hit(&page)) break;
         js_eval(&page, s.code, s.name);
@@ -1874,6 +2569,11 @@ static void run_page_scripts(const vector<JsScript>& scripts, litehtml::document
 }
 static void js_destroy_page(JsPage* p) {
     if (!p) return;
+    if (!p->log.empty()) {
+        if (!g_js_log_all.empty()) g_js_log_all += "\n---\n";
+        g_js_log_all += p->log;
+        if (g_js_log_all.size() > 60000) g_js_log_all = g_js_log_all.substr(g_js_log_all.size() - 60000);
+    }
     if (p->ctx) { for (auto& t : p->timers) JS_FreeValue(p->ctx, t.cb); JS_FreeContext(p->ctx); }
     if (p->rt) JS_FreeRuntime(p->rt);
     delete p;
@@ -1936,13 +2636,55 @@ static JsClickRes js_dispatch_click(JsPage* p, int idx) {
     }
     JS_FreeValue(p->ctx, f);
     JS_FreeValue(p->ctx, g);
+    js_drain_jobs(p);
     p->deadline = 0;
     return out;
+}
+static JsClickRes js_dispatch_event(JsPage* p, int idx, const string& type) {
+    JsClickRes out;
+    if (!p || !p->ctx || idx < 0) return out;
+    p->deadline = now_ms() + 1000;
+    JSValue g = JS_GetGlobalObject(p->ctx);
+    JSValue f = JS_GetPropertyStr(p->ctx, g, "__lb_event");
+    if (JS_IsFunction(p->ctx, f)) {
+        JSValue a = JS_NewInt32(p->ctx, idx);
+        JSValue b = JS_NewString(p->ctx, type.c_str());
+        JSValue args[2] = {a, b};
+        JSValue r = JS_Call(p->ctx, f, JS_UNDEFINED, 2, args);
+        JS_FreeValue(p->ctx, a); JS_FreeValue(p->ctx, b);
+        out.ok = true;
+        if (JS_IsException(r)) js_report(p, type);
+        else if (!JS_IsUndefined(r) && !JS_IsNull(r)) {
+            JSValue h = JS_GetPropertyStr(p->ctx, r, "handled");
+            out.handled = js_str(p->ctx, h) == "true";
+            JS_FreeValue(p->ctx, h);
+            JSValue pv = JS_GetPropertyStr(p->ctx, r, "prevented");
+            out.prevented = js_str(p->ctx, pv) == "true";
+            JS_FreeValue(p->ctx, pv);
+        }
+        JS_FreeValue(p->ctx, r);
+    }
+    JS_FreeValue(p->ctx, f);
+    JS_FreeValue(p->ctx, g);
+    js_drain_jobs(p);
+    p->deadline = 0;
+    return out;
+}
+static void js_push_rects(JsPage* p, const vector<std::pair<int, Rect>>& rects, int scroll_y, int viewport_h) {
+    if (!p || !p->ctx) return;
+    string code = "globalThis.__lb_setrects&&globalThis.__lb_setrects({";
+    for (size_t i = 0; i < rects.size(); i++) {
+        if (i) code += ",";
+        code += std::to_string(rects[i].first) + ":[" + std::to_string(rects[i].second.x) + "," + std::to_string(rects[i].second.y) + "," +
+                std::to_string(rects[i].second.w) + "," + std::to_string(rects[i].second.h) + "]";
+    }
+    code += "}," + std::to_string(scroll_y) + "," + std::to_string(viewport_h) + ");";
+    js_eval(p, code, "rects");
 }
 static bool js_pump_due(JsPage* p) {
     if (!p || !p->ctx) return false;
     p->deadline = now_ms() + 200;
-    bool ran = false;
+    bool ran = js_drain_jobs(p);
     int calls = 0;
     while (!p->timers.empty() && calls < 20) {
         if (js_deadline_hit(p)) break;
@@ -1956,6 +2698,7 @@ static bool js_pump_due(JsPage* p) {
             JSValue r = JS_Call(p->ctx, t.cb, JS_UNDEFINED, 0, nullptr);
             if (JS_IsException(r)) js_report(p, "timer");
             JS_FreeValue(p->ctx, r);
+            if (js_drain_jobs(p)) ran = true;
         } else {
             JSValue cb = t.cb;
             p->timers.erase(p->timers.begin() + (long)best);
@@ -1963,6 +2706,7 @@ static bool js_pump_due(JsPage* p) {
             JS_FreeValue(p->ctx, cb);
             if (JS_IsException(r)) js_report(p, "timer");
             JS_FreeValue(p->ctx, r);
+            if (js_drain_jobs(p)) ran = true;
         }
         ran = true; calls++;
     }
@@ -1987,6 +2731,7 @@ static void run_job(const Job& j) {
     else if (j.url == "about:history") { html = history_html(); final_url = "about:history"; }
     else if (j.url == "about:downloads") { html = downloads_html(); final_url = "about:downloads"; }
     else if (j.url == "about:help") { html = help_html(); final_url = "about:help"; }
+    else if (j.url == "about:jslog") { html = jslog_html(); final_url = "about:jslog"; }
     else if (j.url == "about:error") { html = j.html; final_url = "about:error"; }
     else {
         set_pct(2); set_status("Connecting...");
@@ -2112,7 +2857,7 @@ static void run_job(const Job& j) {
                 if (!e) return;
                 int my_idx = -1;
                 const char* lb = e->get_attr("data-lb-el");
-                if (lb && *lb) my_idx = atoi(lb);
+                if (false) my_idx = atoi(lb); // 54: snapshot ordinal (js_walk_n), NOT previous runtime data-lb-el
                 else if (js_walk_n < 2000) my_idx = js_walk_n;
                 if (js_walk_n < 2000) js_walk_n++;
                 if (my_idx >= 0) {
@@ -2339,11 +3084,12 @@ static void start_load(const string& url, bool reuse, const Post& post = Post())
 }
 // Re-lay out a page after a JS mutation: same worker pipeline, but the live runtime stays ours.
 static void js_rerender_from_html(const string& html, const string& title) {
-    { FILE* df = fopen((g_dir + "/js-last.html").c_str(), "w"); if (df) { fwrite(html.data(), 1, html.size(), df); fclose(df); } }
+    // 53: js-last.html debug dump removed (see about:jslog)
     Job j;
     j.gen = ++g_gen; j.url = cur_final; j.reuse = true; j.html = html; j.final_url = cur_final; j.title_override = title;
     j.scale = zoom_scale(); j.book = book_mode; j.pw = topP.w; j.ph = topP.h;
     if (g_js_page) { g_js_page->gen = j.gen; g_js_page->deadline = 0; }
+    pending_scroll = scroll_y;   // 52: a JS rerender must not lose the reader's place
     g_js_rerender = true; loading = true; bot_dirty = true;
     post_job(j);
 }
@@ -2419,6 +3165,12 @@ static void handle_about_action(const string& url) {
 }
 static void navigate(const string& url, bool push, const Post& post) {
     if (url.empty()) return;
+    if (url == "about:jslog" && g_js_page && !g_js_page->log.empty()) {
+        if (!g_js_log_all.empty()) g_js_log_all += "\n---\n";
+        g_js_log_all += g_js_page->log;
+        if (g_js_log_all.size() > 60000) g_js_log_all = g_js_log_all.substr(g_js_log_all.size() - 60000);
+        g_js_page->log.clear();
+    }
     if (url == "about:quit" || url.rfind("about:set?", 0) == 0 || url.rfind("about:remove?", 0) == 0 || url.rfind("about:history-clear", 0) == 0 || url.rfind("about:history-remove?", 0) == 0 || url.rfind("about:download?", 0) == 0) { handle_about_action(url); return; }
     record_history(url, url);
     pending_scroll = 0;
@@ -2503,12 +3255,58 @@ static void submit_form(int form, int submit_field);
 static void toggle_field(int fi);
 static void open_chooser_select(int fi);
 static void open_chooser_file(int fi);
+// Push live field values (typed text, toggles, selects) into the JS snapshot. Links carry the field->element mapping.
+static void js_sync_fields(JsPage* p) {
+    if (!p || !p->ctx) return;
+    for (auto& L : links) {
+        if (L.field < 0 || L.field >= (int)g_fields.size() || L.js < 0) continue;
+        const Field& f = g_fields[L.field];
+        string v = f.value;
+        if (f.select && f.sel >= 0 && f.sel < (int)f.opts.size()) v = f.opts[f.sel].first;
+        string code = "globalThis.__lb_setfield&&globalThis.__lb_setfield(" + std::to_string(L.js) + "," + js_quote(v) + "," +
+                      (f.checked ? "1" : "0") + "," + js_quote(v) + ");";
+        js_eval(p, code, "syncfield");
+    }
+}
+static void js_apply_scroll_req() {
+    if (!g_js_page || !g_js_page->ctx) return;
+    JSValue g = JS_GetGlobalObject(g_js_page->ctx);
+    JSValue v = JS_GetPropertyStr(g_js_page->ctx, g, "__LB_SCROLL__");
+    string sv = js_str(g_js_page->ctx, v);
+    JS_FreeValue(g_js_page->ctx, v);
+    JS_SetPropertyStr(g_js_page->ctx, g, "__LB_SCROLL__", JS_NewString(g_js_page->ctx, ""));
+    JS_FreeValue(g_js_page->ctx, g);
+    if (!sv.empty()) {
+        scroll_y = atoi(sv.c_str());
+        if (scroll_y < 0) scroll_y = 0;
+        if (page_h > 0 && scroll_y > page_h) scroll_y = page_h;
+    }
+}
+// Run a JS handler for element idx + event type. Returns true if the browser should NOT do its default action.
+static bool js_event_dispatch(int idx, const string& type, bool has_default, bool& prevented, bool allow_rerender = true) {
+    prevented = false;
+    if (!g_js_page || idx < 0 || loading) return false;
+    JsPage* p = g_js_page; p->gen = g_gen.load();
+    js_push_rects(p, g_js_rects, scroll_y, topP.h);
+    js_sync_fields(p);
+    js_clear_state(p);
+    JsClickRes r = js_dispatch_event(p, idx, type);
+    if (!r.ok) return false;
+    string html, nav, ttl; js_collect_state(p, html, nav, ttl);
+    if (!nav.empty()) { string dest = resolve_url(cur_final, nav); if (dest != cur_final) { navigate(dest); return true; } }
+    prevented = r.prevented;
+    if (has_default && !prevented) return false;
+    if (allow_rerender && !html.empty()) { js_rerender_from_html(html, ttl); return true; }
+    return allow_rerender ? r.handled : false;
+}
 // Run a JS click handler for element idx. Returns true if the browser should NOT do its default action.
 static bool js_click_dispatch(int idx, bool has_default, bool& prevented) {
     prevented = false;
     if (!g_js_page || idx < 0 || loading) return false;
     JsPage* p = g_js_page; p->gen = g_gen.load();
     js_clear_state(p);
+    js_push_rects(p, g_js_rects, scroll_y, topP.h);
+    js_sync_fields(p);
     JsClickRes r = js_dispatch_click(p, idx);
     if (!r.ok) return false;
     string html, nav, ttl; js_collect_state(p, html, nav, ttl);
@@ -2523,11 +3321,35 @@ static void open_focus() {
     int fld = links[focus_link].field;
     if (fld >= 0 && fld < (int)g_fields.size()) {
         // Phase 4: a submit/button with a JS handler runs it first; preventDefault (or no form to submit) stops the default.
-        if (g_fields[fld].submit && links[focus_link].js >= 0) { bool prev = false; bool has_def = g_fields[fld].form >= 0; if (js_click_dispatch(links[focus_link].js, has_def, prev)) return; }
-        if (g_fields[fld].text) activate_field(fld);
+        if (g_fields[fld].submit && links[focus_link].js >= 0) {
+            bool prev = false; bool has_def = g_fields[fld].form >= 0;
+            if (js_click_dispatch(links[focus_link].js, has_def, prev)) return;
+            if (has_def && g_js_page) {
+                for (size_t fi = 0; fi < g_fields.size(); fi++) {
+                    if (g_fields[fi].form != g_fields[fld].form) continue;
+                    int fjs = -1; for (auto& L : links) if (L.field == (int)fi && L.js >= 0) { fjs = L.js; break; }
+                    if (fjs < 0) continue;
+                    bool pv = false;
+                    if (js_event_dispatch(fjs, "input", false, pv, false)) return;
+                    if (!g_js_page) return;
+                    if (js_event_dispatch(fjs, "change", false, pv, false)) return;
+                }
+                int form_js = -1;
+                if (g_js_page && g_js_page->ctx) {
+                    string code = "globalThis.__LB_FORMJS__=(globalThis.__lb_formof?globalThis.__lb_formof(" + std::to_string(links[focus_link].js) + "):-1);";
+                    js_eval(g_js_page, code, "formof");
+                    JSValue gg = JS_GetGlobalObject(g_js_page->ctx);
+                    JSValue vv = JS_GetPropertyStr(g_js_page->ctx, gg, "__LB_FORMJS__");
+                    form_js = atoi(js_str(g_js_page->ctx, vv).c_str());
+                    JS_FreeValue(g_js_page->ctx, vv); JS_FreeValue(g_js_page->ctx, gg);
+                }
+                if (g_js_page && form_js >= 0 && js_event_dispatch(form_js, "submit", true, prev)) return;
+            }
+        }
+        if (g_fields[fld].text) { if (links[focus_link].js >= 0) { bool prev = false; if (js_click_dispatch(links[focus_link].js, true, prev)) return; } activate_field(fld); }
         else if (g_fields[fld].submit) submit_form(g_fields[fld].form, fld);
-        else if (g_fields[fld].toggle) toggle_field(fld);
-        else if (g_fields[fld].select) open_chooser_select(fld);
+        else if (g_fields[fld].toggle) { if (links[focus_link].js >= 0) { bool prev = false; if (js_click_dispatch(links[focus_link].js, true, prev)) return; } toggle_field(fld); }
+        else if (g_fields[fld].select) { if (links[focus_link].js >= 0) { bool prev = false; if (js_click_dispatch(links[focus_link].js, true, prev)) return; } open_chooser_select(fld); }
         else if (g_fields[fld].file) open_chooser_file(fld);
         return;
     }
@@ -2774,7 +3596,16 @@ static void addr_bksp() {
     bot_dirty = true;
 }
 static void text_type(const string& t) {
-    if (field_active >= 0) { g_fields[field_active].value += t; top_dirty = bot_dirty = true; }
+    if (field_active >= 0) {
+        g_fields[field_active].value += t; top_dirty = bot_dirty = true;
+        static Uint32 lb_last_input_ms = 0;
+        Uint32 now_ms2 = SDL_GetTicks();
+        if (g_js_page && now_ms2 - lb_last_input_ms >= 800) {
+            lb_last_input_ms = now_ms2;
+            int fjs = -1; for (auto& L : links) if (L.field == field_active && L.js >= 0) { fjs = L.js; break; }
+            if (fjs >= 0) { bool pv = false; js_event_dispatch(fjs, "input", false, pv, false); }
+        }
+    }
     else addr_type(t);
 }
 static void text_bksp() {
@@ -3565,6 +4396,7 @@ static void take_result() {
     page_w = r.width; page_h = r.height;
     scroll_y = pending_scroll; pending_scroll = 0;
     scroll_x = 0; clamp_scroll();
+    if (g_js_page) js_push_rects(g_js_page, g_js_rects, scroll_y, topP.h); // 54: new runtime starts with empty RECTS
     if (book_mode) { collect_items(); book_goto(scroll_y); }
     loading = false; top_dirty = bot_dirty = true;
     if (getenv("BR_FOCUS")) { focus_link = std::min((int)links.size() - 1, atoi(getenv("BR_FOCUS"))); }
@@ -3770,8 +4602,17 @@ int main(int argc, char** argv) {
         take_result();
         if (g_js_page && !loading && !chooser_on) {
             g_js_page->gen = g_gen.load();
+            { static int lb_last_scroll = -99999; static size_t lb_last_nrects = 0; static JsPage* lb_last_rect_page = nullptr;
+              if (g_js_page != lb_last_rect_page || scroll_y != lb_last_scroll || g_js_rects.size() != lb_last_nrects) {
+                  lb_last_rect_page = g_js_page;
+                  lb_last_scroll = scroll_y; lb_last_nrects = g_js_rects.size();
+                  js_push_rects(g_js_page, g_js_rects, scroll_y, topP.h);
+              } }
+            js_apply_scroll_req();
             js_clear_state(g_js_page);
-            if (js_pump_due(g_js_page)) {
+            bool lb_pump_ran = js_drain_jobs(g_js_page);
+            if (js_pump_due(g_js_page)) lb_pump_ran = true;
+            if (lb_pump_ran) {
                 string html, nav, ttl; js_collect_state(g_js_page, html, nav, ttl);
                 if (!nav.empty()) { string dest = resolve_url(cur_final, nav); if (dest != cur_final) navigate(dest); }
                 else if (!html.empty()) js_rerender_from_html(html, ttl);
