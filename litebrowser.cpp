@@ -11,7 +11,7 @@
 #include <curl/curl.h>
 #include <litehtml.h>
 #include <litehtml/el_text.h>
-
+#include <quickjs.h>
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -236,6 +236,7 @@ struct Settings {
     bool safe_layout = true;   // turn flex/grid into plain blocks (litehtml's flex layout can hang on big sites)
     int timeout_s = 60;        // give a page this long to load before stopping it
     bool probe = true;         // try big pages in a throwaway child process first
+    bool js = false;           // experimental JavaScript
     uint32_t light_bg = 0xffffff, light_fg = 0x222222;   // page colors used when page styles are off (Light mode)
 };
 static Settings g_set;
@@ -900,6 +901,7 @@ static void load_settings() {
         else if (key == "safe") g_set.safe_layout = v != "0";
         else if (key == "probe") g_set.probe = v != "0";
         else if (key == "timeout") g_set.timeout_s = std::max(5, std::min(600, atoi(v.c_str())));
+        else if (key == "js") g_set.js = v != "0";
         else if (key == "lbg") { uint32_t c; if (parse_color(v, c)) g_set.light_bg = c; }
         else if (key == "lfg") { uint32_t c; if (parse_color(v, c)) g_set.light_fg = c; }
     }
@@ -910,6 +912,7 @@ static void save_settings() {
     if (!f) return;
     fprintf(f, "lbg=%06x\nlfg=%06x\n", (unsigned)(g_set.light_bg & 0xffffffu), (unsigned)(g_set.light_fg & 0xffffffu));
     fprintf(f, "images=%d\ncss=%d\ncookies=%d\norient=%s\nmaxkb=%d\nzoom=%d\nsafe=%d\nprobe=%d\ntimeout=%d\n", g_set.images, g_set.css, g_set.cookies, g_set.book_cw ? "cw" : "ccw", g_set.maxkb, g_set.zoom, g_set.safe_layout, g_set.probe, g_set.timeout_s);
+    fprintf(f, "js=%d\n", g_set.js);
     fclose(f);
 }
 static void apply_settings() {
@@ -940,6 +943,7 @@ struct Result {
     vector<Link> links;
     vector<Field> fields; vector<FormInfo> forms;
     int width = 0, height = 0;
+    int js_scripts = 0, js_errors = 0; string js_log, js_nav;
 };
 static std::mutex g_jobmx;
 static std::condition_variable g_jobcv;
@@ -1071,7 +1075,7 @@ static string help_html() {
         "<b>B</b>: back, <b>X</b>: forward, <b>Y</b>: reload, <b>L/R</b>: page up/down (turn the page in book mode), <b>Start</b>: home. "
         "<b>Select</b>+L/R: zoom, Select+Y: light mode on/off, Select+Start: quit.</p>"
         "<h3>Zoom</h3><p>Use <b>Zoom-</b> and <b>Zoom+</b>, Select+L/R, or pinch on the touchscreen.</p>"
-        "<p>There is no JavaScript: sites that need it look broken or empty. Type <b>view-source:</b> before an address to see what a site sent.</p>"
+        "<p>JavaScript is off by default and experimental: scripts can read the page, but cannot change it yet. Type <b>view-source:</b> before an address to see what a site sent.</p>"
         "<p><a href=\"about:home\">Back to the home page</a></p>");
 }
 static string settings_html() {
@@ -1091,6 +1095,7 @@ static string settings_html() {
     h += "<p>Give up on a page after: <b>" + std::to_string(g_set.timeout_s) + " s</b> &nbsp; <a href=\"about:set?timeout=30\">30 s</a> &nbsp; <a href=\"about:set?timeout=60\">60 s</a> &nbsp; <a href=\"about:set?timeout=120\">2 min</a></p>";
     h += "<p>Simplify page layout (flex and grid become plain blocks): " + onoff(g_set.safe_layout, "safe") + " <br><small>Keeps big sites from freezing the browser. Turn it off only to experiment.</small></p>";
     h += "<p>Test big pages first (stops a page that would freeze or run out of memory): " + onoff(g_set.probe, "probe") + "</p>";
+    h += "<p>JavaScript (experimental; scripts can read the page but not change it yet): " + onoff(g_set.js, "js") + "</p>";
     h += "<p>Downloaded this session: <b>" + fmt_bytes(g_bytes_total.load()) + "</b></p>";
     h += "<h3>Reading</h3><p>Zoom: <b>" + std::to_string(g_set.zoom) + "%</b> &nbsp; <a href=\"about:set?zoom=100\">reset to 100%</a> (change it with Zoom- / Zoom+)</p>";
     h += string("<p>Book mode: device turned <b>") + (g_set.book_cw ? "clockwise" : "counter-clockwise") + "</b> &nbsp; "
@@ -1253,6 +1258,383 @@ static string github_repo_banner(const string& html_in, const string& base_url) 
     if (body != string::npos) { size_t gt = html_in.find('>', body); if (gt != string::npos) return html_in.substr(0, gt + 1) + banner + html_in.substr(gt + 1); }
     return banner + html_in;
 }
+// ----------------------------------------------------------------------------------------------
+// JavaScript Phase 1/2 (experimental, default off): QuickJS-NG runs page scripts on the worker
+// thread against a read-only snapshot of the litehtml tree. No DOM mutation, no fetch/XHR yet:
+// location.assign() and location.href= are recorded in js_nav instead of navigating. Scripts are
+// fetched/collected before strip_bloat() removes them, then run after litehtml has rendered.
+// ----------------------------------------------------------------------------------------------
+struct JsScript { string code, name; };
+struct JsTimer { JSValue cb; long long due = 0; int every = 0, id = 0; };
+struct JsPage {
+    JSRuntime* rt = nullptr; JSContext* ctx = nullptr;
+    vector<JsTimer> timers; int next_id = 1;
+    string log; int errors = 0; long long deadline = 0; int gen = 0;
+};
+static bool js_deadline_hit(JsPage* p) {
+    if (!p) return true;
+    if (p->deadline && now_ms() > p->deadline) return true;
+    return p->gen && g_gen.load() != p->gen;
+}
+static int js_interrupt(JSContext*, void* opaque) { return js_deadline_hit((JsPage*)opaque) ? 1 : 0; }
+static string js_str(JSContext* ctx, JSValueConst v) {
+    if (!ctx) return "";
+    const char* s = JS_ToCString(ctx, v);
+    if (!s) return "";
+    string o = s; JS_FreeCString(ctx, s); return o;
+}
+static void js_append_log(JsPage* p, const string& line) {
+    LOG("[js] %s", line.c_str());
+    if (p && p->log.size() < 8000) { if (!p->log.empty()) p->log += "\n"; p->log += line; }
+}
+static void js_report(JsPage* p, const string& where) {
+    if (!p || !p->ctx) return;
+    JSValue e = JS_GetException(p->ctx);
+    string line = "error: " + where + ": " + js_str(p->ctx, e);
+    JS_FreeValue(p->ctx, e);
+    js_append_log(p, line);
+    p->errors++;
+}
+static void js_log_line(JsPage* p, const char* kind, JSContext* ctx, int argc, JSValueConst* argv) {
+    string line = kind; line += ":";
+    for (int i = 0; i < argc; i++) { line += (i ? " " : " "); line += js_str(ctx, argv[i]); }
+    js_append_log(p, line);
+}
+static JSValue js_console_log(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) { js_log_line((JsPage*)JS_GetContextOpaque(ctx), "log", ctx, argc, argv); return JS_UNDEFINED; }
+static JSValue js_console_info(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) { js_log_line((JsPage*)JS_GetContextOpaque(ctx), "info", ctx, argc, argv); return JS_UNDEFINED; }
+static JSValue js_console_warn(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) { js_log_line((JsPage*)JS_GetContextOpaque(ctx), "warn", ctx, argc, argv); return JS_UNDEFINED; }
+static JSValue js_console_error(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) { js_log_line((JsPage*)JS_GetContextOpaque(ctx), "error", ctx, argc, argv); return JS_UNDEFINED; }
+static JSValue js_add_timer(JsPage* p, JSContext* ctx, JSValueConst cb, int delay, int every) {
+    if (!p || !JS_IsFunction(ctx, cb)) return JS_NewInt32(ctx, -1);
+    JsTimer t; t.cb = JS_DupValue(ctx, cb); t.every = every; t.id = p->next_id++;
+    t.due = now_ms() + std::max(0, std::min(delay, 60000));
+    p->timers.push_back(t);
+    return JS_NewInt32(ctx, t.id);
+}
+static JSValue js_set_timeout(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
+    JsPage* p = (JsPage*)JS_GetContextOpaque(ctx);
+    int delay = argc > 1 ? atoi(js_str(ctx, argv[1]).c_str()) : 0;
+    return js_add_timer(p, ctx, argc ? argv[0] : JS_UNDEFINED, delay, 0);
+}
+static JSValue js_set_interval(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
+    JsPage* p = (JsPage*)JS_GetContextOpaque(ctx);
+    int delay = argc > 1 ? atoi(js_str(ctx, argv[1]).c_str()) : 0;
+    int every = std::max(25, delay);
+    return js_add_timer(p, ctx, argc ? argv[0] : JS_UNDEFINED, every, every);
+}
+static JSValue js_clear_timer(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
+    JsPage* p = (JsPage*)JS_GetContextOpaque(ctx);
+    int id = argc ? atoi(js_str(ctx, argv[0]).c_str()) : -1;
+    if (p) for (size_t i = 0; i < p->timers.size(); i++) if (p->timers[i].id == id) {
+        JS_FreeValue(ctx, p->timers[i].cb);
+        p->timers.erase(p->timers.begin() + (long)i);
+        break;
+    }
+    return JS_UNDEFINED;
+}
+static string js_quote(const string& s) {
+    string o = "\""; char b[8];
+    for (unsigned char c : s) {
+        if (c == '"') o += "\\\"";
+        else if (c == '\\') o += "\\\\";
+        else if (c == '\n') o += "\\n";
+        else if (c == '\r') o += "\\r";
+        else if (c == '\t') o += "\\t";
+        else if (c == '<') o += "\\u003c";
+        else if (c < 0x20) { snprintf(b, sizeof b, "\\u%04x", c); o += b; }
+        else o += (char)c;
+    }
+    o += "\"";
+    return o;
+}
+static void collect_scripts(const string& html, const string& base, int gen, vector<JsScript>& out) {
+    string low = lower(html);
+    size_t total = 0;
+    for (size_t p = 0; p < html.size() && out.size() < 20;) {
+        p = low.find("<script", p);
+        if (p == string::npos) break;
+        size_t gt = html.find('>', p);
+        if (gt == string::npos) break;
+        string open = html.substr(p, gt - p);
+        string type = lower(attr_value(open, "type"));
+        size_t body_b = gt + 1;
+        size_t body_e = low.find("</script", body_b);
+        if (body_e == string::npos) break;
+        string code = html.substr(body_b, body_e - body_b);
+        bool js_type = type.empty() || type.find("javascript") != string::npos || type.find("ecmascript") != string::npos;
+        if (type == "module") LOG("[js] skipping module script (not in Phase 1)");
+        else if (js_type) {
+            string src = attr_value(open, "src"), code2;
+            string name = src.empty() ? ("inline-" + std::to_string(out.size() + 1)) : src;
+            if (!src.empty()) {
+                string url = resolve_url(base, src), fetched;
+                name = url;
+                if (http_get(url, fetched, nullptr, nullptr, 512u * 1024, 10, gen)) code2 = fetched;
+            } else code2 = code;
+            if (code2.size() > 512 * 1024) code2.resize(512 * 1024);
+            if (code2.find_first_not_of(" \t\r\n") != string::npos && total + code2.size() <= 1024 * 1024) {
+                total += code2.size();
+                out.push_back({code2, name});
+            }
+        }
+        size_t cg = html.find('>', body_e);
+        p = cg == string::npos ? html.size() : cg + 1;
+    }
+}
+struct JsElSnap { string tag, id, cls, text; vector<std::pair<string, string>> attrs; int parent = -1; vector<int> kids; };
+static string js_elements_js(litehtml::document::ptr doc) {
+    vector<JsElSnap> els;
+    auto walk = [&](auto&& self, const litehtml::element::ptr& el, int parent) -> void {
+        if (!el || els.size() >= 2000) return;
+        int idx = (int)els.size();
+        JsElSnap e; e.parent = parent;
+        const char* tn = el->get_tagName(); e.tag = tn ? tn : "";
+        static const char* AN[] = {"id", "class", "href", "src", "name", "type", "value", "action", "method", "title", "alt", "placeholder", "rel", "target", "role", "for", "colspan", "rowspan"};
+        for (auto* a : AN) { const char* v = el->get_attr(a); if (v) e.attrs.push_back({a, v}); }
+        for (auto& kv : e.attrs) { if (kv.first == "id") e.id = kv.second; if (kv.first == "class") e.cls = kv.second; }
+        string t; el->get_text(t); e.text = t.substr(0, 2000);
+        els.push_back(e);
+        auto kids = el->children();
+        for (auto& c : kids) {
+            int before = (int)els.size();
+            self(self, c, idx);
+            if ((int)els.size() > before) els[idx].kids.push_back(before);
+        }
+    };
+    if (doc && doc->root()) walk(walk, doc->root(), -1);
+    string o = "globalThis.__LB_EL__=[";
+    for (size_t i = 0; i < els.size(); i++) {
+        if (i) o += ",";
+        o += "{\"tag\":" + js_quote(els[i].tag) + ",\"id\":" + js_quote(els[i].id) + ",\"className\":" + js_quote(els[i].cls) +
+             ",\"textContent\":" + js_quote(els[i].text) + ",\"parent\":" + std::to_string(els[i].parent) + ",\"kids\":[";
+        for (size_t k = 0; k < els[i].kids.size(); k++) { if (k) o += ","; o += std::to_string(els[i].kids[k]); }
+        o += "],\"attrs\":{";
+        for (size_t k = 0; k < els[i].attrs.size(); k++) { if (k) o += ","; o += js_quote(els[i].attrs[k].first) + ":" + js_quote(els[i].attrs[k].second); }
+        o += "}}";
+    }
+    o += "];\n";
+    return o;
+}
+static const char* JS_BOOTSTRAP = R"LBJS(
+globalThis.__LB_NAV__ = "";
+(function(){
+  var EL = globalThis.__LB_EL__ || [];
+  var listeners = {document:{}, window:{}};
+  function descendants(i){ var out=[]; (function rec(j){ (EL[j].kids||[]).forEach(function(k){ out.push(k); rec(k); }); })(i); return out; }
+  function wrap(i){
+    var s = EL[i]; if(!s) return null; if(s._w) return s._w;
+    var o = {
+      tagName:(s.tag||"").toUpperCase(), nodeName:(s.tag||"").toUpperCase(), id:s.id||"", className:s.className||"",
+      textContent:s.textContent||"", parentNode:null, childNodes:[], children:[], _i:i,
+      getAttribute:function(n){ var v=s.attrs[String(n).toLowerCase()]; return v===undefined?null:v; },
+      hasAttribute:function(n){ return s.attrs[String(n).toLowerCase()]!==undefined; },
+      querySelector:function(sel){ var r=queryAll(sel,this._i); return r.length?r[0]:null; },
+      querySelectorAll:function(sel){ return queryAll(sel,this._i); },
+      getElementsByTagName:function(t){ var self=this; return descendants(self._i).filter(function(j){ return !t||t==="*"||EL[j].tag.toLowerCase()===String(t).toLowerCase(); }).map(wrap); }
+    };
+    s._w = o;
+    o.parentNode = s.parent>=0 ? wrap(s.parent) : null;
+    o.childNodes = (s.kids||[]).map(wrap);
+    o.children = o.childNodes.filter(function(c){ return c && c.tagName; });
+    return o;
+  }
+  function matchSimple(s, part){
+    if(!part) return false;
+    var i=0, tag="";
+    if(part[0]==="*"){ tag="*"; i=1; } else { while(i<part.length && /[A-Za-z0-9_-]/.test(part[i])) i++; tag=part.slice(0,i); }
+    if(tag && tag!=="*" && s.tag.toLowerCase()!==tag.toLowerCase()) return false;
+    while(i<part.length){
+      var c=part[i];
+      if(c==="#"||c==="."){
+        var j=i+1; while(j<part.length && /[A-Za-z0-9_-]/.test(part[j])) j++;
+        var v=part.slice(i+1,j); if(!v) return false;
+        if(c==="#"){ if(s.attrs.id!==v) return false; }
+        else if((" "+(s.className||"")+" ").indexOf(" "+v+" ")<0) return false;
+        i=j;
+      } else if(c==="["){
+        var e=part.indexOf("]",i); if(e<0) return false;
+        var inner=part.slice(i+1,e), m=inner.match(/^([A-Za-z0-9_-]+)\s*(?:([~|^$*]?=)\s*(.*))?$/);
+        if(!m) return false;
+        var av=s.attrs[m[1].toLowerCase()];
+        if(m[2]){
+          if(av===undefined) return false;
+          var want=m[3].trim().replace(/^["']|["']$/g,"");
+          if(m[2]==="=" && av!==want) return false;
+          if(m[2]==="^=" && av.indexOf(want)!==0) return false;
+          if(m[2]==="$=" && av.substr(av.length-want.length)!==want) return false;
+          if(m[2]==="*=" && av.indexOf(want)<0) return false;
+          if(m[2]==="~=" && (" "+av+" ").indexOf(" "+want+" ")<0) return false;
+          if(m[2]==="|=" && !(av===want||av.indexOf(want+"-")===0)) return false;
+        } else if(av===undefined) return false;
+        i=e+1;
+      } else return false;
+    }
+    return true;
+  }
+  function matchChain(si, parts){
+    if(!matchSimple(EL[si], parts[parts.length-1])) return false;
+    var anc=EL[si].parent, pi=parts.length-2;
+    while(pi>=0){
+      var found=false;
+      while(anc>=0){ if(matchSimple(EL[anc],parts[pi])){ found=true; anc=EL[anc].parent; break; } anc=EL[anc].parent; }
+      if(!found) return false;
+      pi--;
+    }
+    return true;
+  }
+  function queryAll(sel, within){
+    var cand = (within===undefined||within<0) ? EL.map(function(_,j){ return j; }) : descendants(within);
+    var groups = String(sel).split(",").map(function(g){ return g.trim().split(/\s+/).filter(Boolean); }).filter(function(g){ return g.length; });
+    var out=[];
+    cand.forEach(function(j){ if(EL[j].tag && groups.some(function(g){ return matchChain(j,g); })) out.push(wrap(j)); });
+    return out;
+  }
+  function byTag(t){
+    var out=[];
+    EL.forEach(function(s,j){ if(!t||t==="*"||s.tag.toLowerCase()===String(t).toLowerCase()) out.push(wrap(j)); });
+    return out;
+  }
+  var bodyI=-1; EL.forEach(function(s,j){ if(bodyI<0 && s.tag.toLowerCase()==="body") bodyI=j; });
+  globalThis.document = {
+    title: globalThis.__LB_TITLE__ || "",
+    documentElement: wrap(0),
+    body: bodyI>=0 ? wrap(bodyI) : null,
+    getElementById:function(id){ for(var j=0;j<EL.length;j++) if(EL[j].attrs.id===String(id)) return wrap(j); return null; },
+    getElementsByTagName: byTag,
+    getElementsByClassName:function(c){ return queryAll("."+String(c).split(/\s+/)[0]); },
+    querySelector:function(sel){ var r=queryAll(sel); return r.length?r[0]:null; },
+    querySelectorAll:function(sel){ return queryAll(sel); },
+    createElement:function(t){ return {tagName:String(t).toUpperCase(), style:{}, children:[], setAttribute:function(k,v){ this[k]=v; }, getAttribute:function(){ return null; }, appendChild:function(c){ this.children.push(c); return c; }}; },
+    addEventListener:function(t,f){ (listeners.document[t]=listeners.document[t]||[]).push(f); },
+    removeEventListener:function(t,f){ var a=listeners.document[t]||[]; var i=a.indexOf(f); if(i>=0) a.splice(i,1); }
+  };
+  var href = globalThis.__LB_URL__ || "";
+  function nav(u){ globalThis.__LB_NAV__ = String(u); }
+  var loc = {protocol:"", host:"", hostname:"", pathname:"", search:"", hash:"", origin:"", assign:nav, replace:nav, reload:function(){}, toString:function(){ return href; }};
+  try { var u=new URL(href); loc.protocol=u.protocol; loc.host=u.host; loc.hostname=u.hostname; loc.pathname=u.pathname; loc.search=u.search; loc.hash=u.hash; loc.origin=u.origin; } catch(e){}
+  Object.defineProperty(loc,"href",{get:function(){ return href; }, set:function(v){ href=String(v); nav(v); }, enumerable:true, configurable:true});
+  globalThis.location = loc;
+  globalThis.window = globalThis; globalThis.self = globalThis;
+  globalThis.navigator = {userAgent:globalThis.__LB_UA__||"", platform:"Linux aarch64", language:"en-US", languages:["en-US","en"], onLine:true};
+  globalThis.innerWidth = globalThis.__LB_W__ || 0;
+  globalThis.innerHeight = globalThis.__LB_H__ || 0;
+  globalThis.setTimeout = function(cb,ms){ return globalThis.__lb_set_timeout(cb,ms); };
+  globalThis.setInterval = function(cb,ms){ return globalThis.__lb_set_interval(cb,ms); };
+  globalThis.clearTimeout = function(id){ return globalThis.__lb_clear_timer(id); };
+  globalThis.clearInterval = globalThis.clearTimeout;
+  globalThis.alert = function(m){ globalThis.console.log("alert: "+m); };
+  var store = {};
+  globalThis.localStorage = {getItem:function(k){ return k in store ? store[k] : null; }, setItem:function(k,v){ store[String(k)]=String(v); }, removeItem:function(k){ delete store[k]; }, clear:function(){ store={}; }};
+  globalThis.addEventListener = function(t,f){ (listeners.window[t]=listeners.window[t]||[]).push(f); };
+  globalThis.removeEventListener = function(t,f){ var a=listeners.window[t]||[]; var i=a.indexOf(f); if(i>=0) a.splice(i,1); };
+  globalThis.__lb_dispatch = function(type){
+    var ev = {type:type, target:globalThis.document, bubbles:false, preventDefault:function(){}, stopPropagation:function(){}};
+    (listeners.window[type]||[]).slice().forEach(function(f){ try{ f(ev); }catch(e){ globalThis.console.error(String(e)); } });
+    (listeners.document[type]||[]).slice().forEach(function(f){ try{ f(ev); }catch(e){ globalThis.console.error(String(e)); } });
+    var prop = globalThis["on"+type]; if(typeof prop==="function") try{ prop(ev); }catch(e){ globalThis.console.error(String(e)); }
+  };
+})();
+)LBJS";
+static bool js_eval(JsPage* p, const string& code, const string& name) {
+    JSValue v = JS_Eval(p->ctx, code.c_str(), code.size(), name.c_str(), JS_EVAL_TYPE_GLOBAL);
+    if (JS_IsException(v)) { js_report(p, name); JS_FreeValue(p->ctx, v); return false; }
+    JS_FreeValue(p->ctx, v);
+    return true;
+}
+static void js_dispatch(JsPage* p, const char* type) {
+    JSValue g = JS_GetGlobalObject(p->ctx);
+    JSValue f = JS_GetPropertyStr(p->ctx, g, "__lb_dispatch");
+    if (JS_IsFunction(p->ctx, f)) {
+        JSValue a = JS_NewString(p->ctx, type);
+        JSValue r = JS_Call(p->ctx, f, JS_UNDEFINED, 1, &a);
+        JS_FreeValue(p->ctx, a);
+        if (JS_IsException(r)) js_report(p, type);
+        JS_FreeValue(p->ctx, r);
+    }
+    JS_FreeValue(p->ctx, f);
+    JS_FreeValue(p->ctx, g);
+}
+static void js_pump(JsPage* p) {
+    long long end = std::min(now_ms() + 1500, p->deadline ? p->deadline : now_ms() + 1500);
+    int calls = 0;
+    while (!p->timers.empty() && calls < 100) {
+        if (js_deadline_hit(p) || now_ms() >= end) break;
+        size_t best = 0;
+        for (size_t i = 1; i < p->timers.size(); i++) if (p->timers[i].due < p->timers[best].due) best = i;
+        long long now = now_ms();
+        if (p->timers[best].due > now) { usleep(5000); continue; }
+        JsTimer t = p->timers[best];
+        if (t.every > 0) {
+            p->timers[best].due = now + t.every;
+            JSValue r = JS_Call(p->ctx, t.cb, JS_UNDEFINED, 0, nullptr);
+            if (JS_IsException(r)) js_report(p, "timer");
+            JS_FreeValue(p->ctx, r);
+        } else {
+            JSValue cb = t.cb;
+            p->timers.erase(p->timers.begin() + (long)best);
+            JSValue r = JS_Call(p->ctx, cb, JS_UNDEFINED, 0, nullptr);
+            JS_FreeValue(p->ctx, cb);
+            if (JS_IsException(r)) js_report(p, "timer");
+            JS_FreeValue(p->ctx, r);
+        }
+        calls++;
+    }
+}
+static void run_page_scripts(const vector<JsScript>& scripts, litehtml::document::ptr doc, const string& url, const string& title, int pw, int ph, int gen, int& errors_out, string& log_out, string& nav_out) {
+    JsPage page; page.gen = gen;
+    long long page_deadline = g_deadline_ms.load();
+    page.deadline = page_deadline ? std::min(page_deadline, now_ms() + 5000) : now_ms() + 5000;
+    page.rt = JS_NewRuntime();
+    if (!page.rt) { errors_out = 1; log_out = "error: could not create JS runtime"; return; }
+    JS_SetMemoryLimit(page.rt, 64u * 1024 * 1024);
+    JS_SetMaxStackSize(page.rt, 4 * 1024 * 1024);
+    JS_SetInterruptHandler(page.rt, js_interrupt, &page);
+    page.ctx = JS_NewContext(page.rt);
+    if (!page.ctx) { JS_FreeRuntime(page.rt); errors_out = 1; log_out = "error: could not create JS context"; return; }
+    JS_SetContextOpaque(page.ctx, &page);
+    JSValue global = JS_GetGlobalObject(page.ctx);
+    JSValue console_obj = JS_NewObject(page.ctx);
+    static const JSCFunctionListEntry console_funcs[] = {
+        JS_CFUNC_DEF("log", 0, js_console_log),
+        JS_CFUNC_DEF("info", 0, js_console_info),
+        JS_CFUNC_DEF("warn", 0, js_console_warn),
+        JS_CFUNC_DEF("error", 0, js_console_error),
+    };
+    JS_SetPropertyFunctionList(page.ctx, console_obj, console_funcs, 4);
+    JS_SetPropertyStr(page.ctx, global, "console", console_obj);
+    static const JSCFunctionListEntry timer_funcs[] = {
+        JS_CFUNC_DEF("__lb_set_timeout", 2, js_set_timeout),
+        JS_CFUNC_DEF("__lb_set_interval", 2, js_set_interval),
+        JS_CFUNC_DEF("__lb_clear_timer", 1, js_clear_timer),
+    };
+    JS_SetPropertyFunctionList(page.ctx, global, timer_funcs, 3);
+    JS_SetPropertyStr(page.ctx, global, "__LB_URL__", JS_NewString(page.ctx, url.c_str()));
+    JS_SetPropertyStr(page.ctx, global, "__LB_TITLE__", JS_NewString(page.ctx, title.c_str()));
+    JS_SetPropertyStr(page.ctx, global, "__LB_UA__", JS_NewString(page.ctx, g_ua.c_str()));
+    JS_SetPropertyStr(page.ctx, global, "__LB_W__", JS_NewInt32(page.ctx, pw));
+    JS_SetPropertyStr(page.ctx, global, "__LB_H__", JS_NewInt32(page.ctx, ph));
+    JS_SetPropertyStr(page.ctx, global, "__LB_NAV__", JS_NewString(page.ctx, ""));
+    JS_FreeValue(page.ctx, global);
+    js_eval(&page, js_elements_js(doc) + string(JS_BOOTSTRAP), "litebrowser-bootstrap");
+    for (auto& s : scripts) {
+        if (js_deadline_hit(&page)) break;
+        js_eval(&page, s.code, s.name);
+    }
+    js_dispatch(&page, "DOMContentLoaded");
+    js_dispatch(&page, "load");
+    js_pump(&page);
+    {
+        JSValue g = JS_GetGlobalObject(page.ctx);
+        JSValue n = JS_GetPropertyStr(page.ctx, g, "__LB_NAV__");
+        if (!JS_IsUndefined(n) && !JS_IsNull(n)) nav_out = js_str(page.ctx, n);
+        JS_FreeValue(page.ctx, n);
+        JS_FreeValue(page.ctx, g);
+    }
+    errors_out = page.errors; log_out = page.log;
+    for (auto& t : page.timers) JS_FreeValue(page.ctx, t.cb);
+    JS_FreeContext(page.ctx);
+    JS_FreeRuntime(page.rt);
+}
 static void run_job(const Job& j) {
     g_cont.job_gen = j.gen;
     g_job_gen = j.gen;
@@ -1264,6 +1646,7 @@ static void run_job(const Job& j) {
     g_deadline_ms = t_start + (long long)std::max(5, g_set.timeout_s) * 1000;
     struct DeadlineClear { ~DeadlineClear() { g_deadline_ms = 0; } } deadline_clear;
     string html, final_url = j.url, ctype, info;
+    vector<JsScript> js_scripts_list; int js_errors = 0; string js_log, js_nav;
     if (j.reuse) { html = j.html; final_url = j.final_url; }
     else if (j.url == "about:home") { html = home_html(); final_url = "about:home"; }
     else if (j.url == "about:settings") { html = settings_html(); final_url = "about:settings"; }
@@ -1312,6 +1695,7 @@ static void run_job(const Job& j) {
         size_t before = html.size();
         html = expand_include_fragments(html, final_url, j.gen);
         html = github_repo_banner(html, final_url);
+        if (g_set.js) collect_scripts(html, final_url, j.gen, js_scripts_list);
         html = strip_bloat(html);                          // scripts + inline SVG: megabytes the page can't use
         if (g_set.safe_layout) html = defang_layout(html);  // inline <style> / style="" too
         DBG("html %zu -> %zu bytes after clean-up", before, html.size());
@@ -1347,6 +1731,8 @@ static void run_job(const Job& j) {
     if (!doc) return;
     guard_check();
     doc->render(j.pw);
+    if (g_set.js && !js_scripts_list.empty() && g_gen.load() == j.gen)
+        run_page_scripts(js_scripts_list, doc, final_url, g_cont.load_title, j.pw, j.ph, j.gen, js_errors, js_log, js_nav);
     set_pct(95);
     bool empty_page = false;
     {   // blank-page diagnosis: no visible text at all usually means "needs JavaScript" or a block page
@@ -1372,6 +1758,9 @@ static void run_job(const Job& j) {
     }
     r.info = info; r.reuse = j.reuse;
     if (empty_page) r.info += (r.info.empty() ? "" : " - ") + string("page is empty");
+    r.js_scripts = (int)js_scripts_list.size(); r.js_errors = js_errors; r.js_log = js_log; r.js_nav = js_nav;
+    if (!js_scripts_list.empty()) r.info += string(r.info.empty() ? " - " : " - ") + "JS: " + std::to_string(js_scripts_list.size()) + " script(s), " + std::to_string(js_errors) + " error(s)";
+    if (!js_nav.empty()) r.info += " - JS wanted: " + js_nav.substr(0, 80);    
     try {
         auto els = doc->root()->select_all("a");
         for (auto& el : els) {
@@ -1629,7 +2018,7 @@ static void handle_about_action(const string& url) {
     }
     if (url.rfind("about:set?", 0) == 0) {
         auto b = [&](const char* k, bool& v) { string x = query_get(url, k); if (!x.empty()) v = x != "0"; };
-        b("images", g_set.images); b("css", g_set.css); b("cookies", g_set.cookies); b("safe", g_set.safe_layout); b("probe", g_set.probe);
+        b("images", g_set.images); b("css", g_set.css); b("cookies", g_set.cookies); b("safe", g_set.safe_layout); b("probe", g_set.probe); b("js", g_set.js);
         string tm = query_get(url, "timeout"); if (!tm.empty()) g_set.timeout_s = std::max(5, std::min(600, atoi(tm.c_str())));
         string o = query_get(url, "orient"); if (!o.empty()) g_set.book_cw = (o == "cw");
         string mk = query_get(url, "maxkb"); if (!mk.empty()) g_set.maxkb = std::max(100, atoi(mk.c_str()));

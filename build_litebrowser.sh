@@ -27,9 +27,11 @@ podman run --rm --platform linux/arm64 -v "$PWD":/src:Z -w /src "$IMAGE" bash -c
   git clone -q --depth 1 --branch v0.9 https://github.com/litehtml/litehtml.git /tmp/lh
   cmake -S /tmp/lh -B /tmp/lhb -DCMAKE_BUILD_TYPE=Release -DLITEHTML_BUILD_TESTING=OFF -DBUILD_SHARED_LIBS=OFF >/dev/null
   cmake --build /tmp/lhb -j"$(nproc)"
-  g++ -std=c++17 -O2 -I/tmp/lh/include -I/tmp/lh/include/litehtml litebrowser.cpp -o '"$OUT"'/litebrowser \
-      /tmp/lhb/liblitehtml.a /tmp/lhb/src/gumbo/libgumbo.a $(sdl2-config --cflags --libs) -lcurl -lpthread \
-      -static-libstdc++ -static-libgcc
+  git clone -q --depth 1 https://github.com/quickjs-ng/quickjs.git /tmp/qjs
+  cmake -S /tmp/qjs -B /tmp/qjsb -DCMAKE_BUILD_TYPE=Release -DQJS_BUILD_EXAMPLES=OFF >/dev/null
+  cmake --build /tmp/qjsb --target qjs -j"$(nproc)"
+  g++ -std=c++17 -O2 -I/tmp/lh/include -I/tmp/lh/include/litehtml -I/tmp/qjs litebrowser.cpp -o '"$OUT"'/litebrowser \
+      /tmp/lhb/liblitehtml.a /tmp/lhb/src/gumbo/libgumbo.a /tmp/qjsb/libqjs.a $(sdl2-config --cflags --libs) -lcurl -lpthread -lm
   strip '"$OUT"'/litebrowser
   F=/usr/share/fonts/truetype/dejavu
   cp $F/DejaVuSans.ttf $F/DejaVuSans-Bold.ttf $F/DejaVuSansMono.ttf $F/DejaVuSansMono-Bold.ttf $F/DejaVuSerif.ttf $F/DejaVuSerif-Bold.ttf '"$OUT"'/fonts/
