@@ -928,7 +928,7 @@ struct Link { Rect r; string href; int field = -1; int js = -1; };
 struct Field {
     string name, type, value, placeholder;
     int form = -1; bool checked = false, text = false, submit = false;
-    bool area = false, select = false, toggle = false, file = false;
+    bool area = false, select = false, toggle = false, file = false, button = false; // 56
     vector<std::pair<string, string>> opts;   // select: (value, label)
     int sel = 0;
     string filepath;                          // file input: chosen file
@@ -1831,7 +1831,7 @@ globalThis.__LB_DIRTY__ = 0;
   try { var __lb_t = globalThis.document.title || ""; Object.defineProperty(globalThis.document, "title", {get:function(){ return globalThis.__LB_TIT__ || ""; }, set:function(v){ globalThis.__LB_TIT__ = String(v); globalThis.__LB_DIRTY__ = 1; }, enumerable:true, configurable:true}); globalThis.__LB_TIT__ = __lb_t; } catch(e){}
   if(typeof globalThis.URL !== "function"){
     function lbUrlParseAbs(s){
-      var m=String(s).match(/^([A-Za-z][A-Za-z0-9+.-]*):\/\/([^\/:?#]*)([^?#]*)(\?[^#]*)?(#[\s\S]*)?$/);
+      var m=String(s).match(/^([A-Za-z][A-Za-z0-9+.-]*):\/\/([^\/\?#]*)([^?#]*)(\?[^#]*)?(#[\s\S]*)?$/);
       if(!m) return null;
       var auth=m[2], hostname=auth, port="";
       if(auth.charAt(0)==="["){ var cbi=auth.indexOf("]"); if(cbi>=0){ hostname=auth.slice(0,cbi+1); if(auth.charAt(cbi+1)===":") port=auth.slice(cbi+2); } }
@@ -2916,7 +2916,8 @@ static void run_job(const Job& j) {
                     f.submit = (t == "submit" || t == "image");
                     f.toggle = (t == "checkbox" || t == "radio");
                     f.file = (t == "file");
-                } else if (pass == 1) f.submit = (t == "submit");
+                    f.button = (t == "button" || t == "reset"); // 56
+                } else if (pass == 1) { f.submit = (t == "submit"); f.button = (t == "button" || t == "reset"); } // 56
                 else if (pass == 2) {
                     f.area = f.text = true; f.type = "textarea";
                     if (auto* te = dynamic_cast<TextareaEl*>(el.get())) f.value = te->initial;
@@ -2934,7 +2935,7 @@ static void run_job(const Job& j) {
                     if (f.opts.empty()) continue;
                     f.value = f.opts[f.sel].first;
                 }
-                bool keep = f.text || f.submit || f.toggle || f.file || f.select || t == "hidden";
+                bool keep = f.text || f.submit || f.toggle || f.file || f.select || f.button || t == "hidden"; // 56
                 if (!keep) continue;
                 int fi = (int)r.fields.size();
                 r.fields.push_back(f); felems.push_back(el.get());
@@ -3657,7 +3658,7 @@ static void submit_form(int form, int submit_field) {
         string bd = "----LiteBrowserForm" + std::to_string((unsigned)rand()) + std::to_string((unsigned)SDL_GetTicks());
         string body;
         for (size_t i = 0; i < g_fields.size(); i++) {
-            if (!included(i)) continue;
+            if (!included(i) || g_fields[i].button) continue; // 56
             const Field& f = g_fields[i];
             body += "--" + bd + "\r\nContent-Disposition: form-data; name=\"" + f.name + "\"";
             if (f.file) {
@@ -3680,7 +3681,7 @@ static void submit_form(int form, int submit_field) {
     }
     string q;
     for (size_t i = 0; i < g_fields.size(); i++) {
-        if (!included(i)) continue;
+        if (!included(i) || g_fields[i].button) continue; // 56
         const Field& f = g_fields[i];
         string v = f.value;
         if ((f.type == "checkbox" || f.type == "radio") && v.empty()) v = "on";
