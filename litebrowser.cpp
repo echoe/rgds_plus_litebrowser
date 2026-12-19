@@ -2513,7 +2513,6 @@ static void run_page_scripts(const vector<JsScript>& scripts, litehtml::document
     JS_SetPropertyStr(page.ctx, global, "__LB_NAV__", JS_NewString(page.ctx, ""));
     JS_FreeValue(page.ctx, global);
     js_eval(&page, js_elements_js(doc) + string(JS_BOOTSTRAP), "litebrowser-bootstrap");
-    js_eval(&page, R"JS((function(){try{if(typeof globalThis.__lb_setfield!=="function")return;var orig=globalThis.__lb_setfield;var prev=globalThis.__lb_fieldprev||(globalThis.__lb_fieldprev={});try{var els=document.querySelectorAll("input,select,textarea");for(var i=0;i<els.length;i++){var e=els[i];if(e&&e._i!==undefined){var v="";try{v=String(e.value||"");}catch(x){}var c=false;try{c=!!e.checked;}catch(x){}prev[e._i]=v+"|"+(c?1:0);}}}catch(x){}globalThis.__lb_setfield=function(idx,val,checked,selval){var had=Object.prototype.hasOwnProperty.call(prev,idx);var oldv=prev[idx];var nv=String(val||"")+"|"+(checked?1:0);orig.call(this,idx,val,checked,selval);prev[idx]=nv;if(had&&oldv!==nv&&typeof globalThis.__lb_event==="function"){try{globalThis.__lb_event(idx,"input");}catch(x){}try{globalThis.__lb_event(idx,"change");}catch(x){}}}})();)JS", "lb-fieldwrap"); // 58
     {
         vector<std::pair<int, Rect>> lb_init_rects;
         int lb_n = 0;
@@ -3085,14 +3084,16 @@ static void start_load(const string& url, bool reuse, const Post& post = Post())
     post_job(j);
 }
 // Re-lay out a page after a JS mutation: same worker pipeline, but the live runtime stays ours.
+static void js_apply_scroll_req(); // 59 fwd
 static void js_rerender_from_html(const string& html, const string& title) {
+    js_apply_scroll_req(); // 59
+    pending_scroll = scroll_y; // 59
     // 53: js-last.html debug dump removed (see about:jslog)
     Job j;
     j.gen = ++g_gen; j.url = cur_final; j.reuse = true; j.html = html; j.final_url = cur_final; j.title_override = title;
     j.scale = zoom_scale(); j.book = book_mode; j.pw = topP.w; j.ph = topP.h;
     if (g_js_page) { g_js_page->gen = j.gen; g_js_page->deadline = 0; }
-    pending_scroll = scroll_y;
-    if (g_js_page && g_js_page->ctx) { JSValue gg9 = JS_GetGlobalObject(g_js_page->ctx); JSValue vv9 = JS_GetPropertyStr(g_js_page->ctx, gg9, "__LB_SCROLL__"); string sv9 = js_str(g_js_page->ctx, vv9); JS_FreeValue(g_js_page->ctx, vv9); JS_SetPropertyStr(g_js_page->ctx, gg9, "__LB_SCROLL__", JS_NewString(g_js_page->ctx, "")); JS_FreeValue(g_js_page->ctx, gg9); if (!sv9.empty()) { pending_scroll = atoi(sv9.c_str()); if (pending_scroll < 0) pending_scroll = 0; } } // 58   // 52: a JS rerender must not lose the reader's place
+    pending_scroll = scroll_y;   // 52: a JS rerender must not lose the reader's place
     g_js_rerender = true; loading = true; bot_dirty = true;
     post_job(j);
 }
@@ -3266,9 +3267,15 @@ static void js_sync_fields(JsPage* p) {
         const Field& f = g_fields[L.field];
         string v = f.value;
         if (f.select && f.sel >= 0 && f.sel < (int)f.opts.size()) v = f.opts[f.sel].first;
+        js_eval(p, R"JS(if(typeof globalThis.__lb_fieldval!=="function"){globalThis.__lb_fieldval=function(i){var A=globalThis.__LB_EL__;var s=A?A[i]:null;if(!s)return "?";if(s.tag==="select"){var first="",sel=null,stack=[i];while(stack.length){var j=stack.shift();var d=A[j];if(d.tag==="option"){var ov=d.attrs.value!==undefined?d.attrs.value:(d._own!==undefined?d._own:(d.textContent||""));if(first==="")first=ov;if(d.attrs.selected!==undefined)sel=ov;}(d.kids||[]).forEach(function(k){stack.push(k);});}return (sel!==null?sel:first)+"|0";}if(s.tag==="textarea")return (s._own!==undefined?s._own:(s.textContent||""))+"|0";var c=(s.tag==="input"&&(s.attrs.type==="checkbox"||s.attrs.type==="radio"))?(s.attrs.checked!==undefined?1:0):0;return (s.attrs.value!==undefined?s.attrs.value:"")+"|"+c;};})JS", "fieldvaldef"); // 59
+        js_eval(p, "globalThis.__LB_FV__=globalThis.__lb_fieldval(" + std::to_string(L.js) + ");", "fieldval"); // 59
         string code = "globalThis.__lb_setfield&&globalThis.__lb_setfield(" + std::to_string(L.js) + "," + js_quote(v) + "," +
                       (f.checked ? "1" : "0") + "," + js_quote(v) + ");";
+        string nv59 = v + "|" + (f.checked ? "1" : "0"); // 59
+        string ov59 = "?"; // 59
+        { JSValue gg59 = JS_GetGlobalObject(p->ctx); JSValue vv59 = JS_GetPropertyStr(p->ctx, gg59, "__LB_FV__"); ov59 = js_str(p->ctx, vv59); JS_FreeValue(p->ctx, vv59); JS_FreeValue(p->ctx, gg59); } // 59
         js_eval(p, code, "syncfield");
+        if (!ov59.empty() && ov59 != "?" && ov59 != nv59) { LOG("lb59 syncfire js=%d ov=%s nv=%s", L.js, ov59.c_str(), nv59.c_str()); js_dispatch_event(p, L.js, "input"); js_dispatch_event(p, L.js, "change"); } // 59
     }
 }
 static void js_apply_scroll_req() {
@@ -3280,10 +3287,11 @@ static void js_apply_scroll_req() {
     JS_SetPropertyStr(g_js_page->ctx, g, "__LB_SCROLL__", JS_NewString(g_js_page->ctx, ""));
     JS_FreeValue(g_js_page->ctx, g);
     if (!sv.empty()) {
+        int old59 = scroll_y; // 59
         scroll_y = atoi(sv.c_str());
         if (scroll_y < 0) scroll_y = 0;
         if (page_h > 0 && scroll_y > page_h) scroll_y = page_h;
-        if (loading) pending_scroll = scroll_y; // 58
+        if (scroll_y != old59) { top_dirty = true; LOG("lb59 scrollreq %d -> %d", old59, scroll_y); } // 59
     }
 }
 // Run a JS handler for element idx + event type. Returns true if the browser should NOT do its default action.
@@ -3291,9 +3299,9 @@ static bool js_event_dispatch(int idx, const string& type, bool has_default, boo
     prevented = false;
     if (!g_js_page || idx < 0 || loading) return false;
     JsPage* p = g_js_page; p->gen = g_gen.load();
+    js_clear_state(p); // 59
     js_push_rects(p, g_js_rects, scroll_y, topP.h);
     js_sync_fields(p);
-    js_clear_state(p);
     JsClickRes r = js_dispatch_event(p, idx, type);
     if (!r.ok) return false;
     string html, nav, ttl; js_collect_state(p, html, nav, ttl);
@@ -3336,9 +3344,9 @@ static void open_focus() {
                     int fjs = -1; for (auto& L : links) if (L.field == (int)fi && L.js >= 0) { fjs = L.js; break; }
                     if (fjs < 0) continue;
                     bool pv = false;
-                    (void)js_event_dispatch(fjs, "input", false, pv, false); // 58
+                    if (js_event_dispatch(fjs, "input", false, pv, false)) return;
                     if (!g_js_page) return;
-                    (void)js_event_dispatch(fjs, "change", false, pv, false); // 58
+                    if (js_event_dispatch(fjs, "change", false, pv, false)) return;
                 }
                 int form_js = -1;
                 if (g_js_page && g_js_page->ctx) {
@@ -3349,7 +3357,8 @@ static void open_focus() {
                     form_js = atoi(js_str(g_js_page->ctx, vv).c_str());
                     JS_FreeValue(g_js_page->ctx, vv); JS_FreeValue(g_js_page->ctx, gg);
                 }
-                if (g_js_page && form_js >= 0) { (void)js_event_dispatch(form_js, "submit", true, prev); js_apply_scroll_req(); if (prev && g_js_page) { string h8, n8, t8; js_collect_state(g_js_page, h8, n8, t8); if (!n8.empty()) { string d8 = resolve_url(cur_final, n8); if (d8 != cur_final) navigate(d8); } else if (!h8.empty()) js_rerender_from_html(h8, t8); return; } } // 58
+                LOG("lb59 form_js=%d form=%d", form_js, g_fields[fld].form); // 59
+                if (g_js_page && form_js >= 0 && js_event_dispatch(form_js, "submit", true, prev)) return;
             }
         }
         if (g_fields[fld].text) { if (links[focus_link].js >= 0) { bool prev = false; if (js_click_dispatch(links[focus_link].js, true, prev)) return; } activate_field(fld); }
@@ -4404,7 +4413,6 @@ static void take_result() {
     scroll_y = pending_scroll; pending_scroll = 0;
     scroll_x = 0; clamp_scroll();
     if (g_js_page) js_push_rects(g_js_page, g_js_rects, scroll_y, topP.h); // 54: new runtime starts with empty RECTS
-    if (g_js_page && !loading) { string h7, n7, t7; js_collect_state(g_js_page, h7, n7, t7); if (!n7.empty()) { string d7 = resolve_url(cur_final, n7); if (d7 != cur_final) navigate(d7); } else if (!h7.empty()) js_rerender_from_html(h7, t7); } // 58
     if (book_mode) { collect_items(); book_goto(scroll_y); }
     loading = false; top_dirty = bot_dirty = true;
     if (getenv("BR_FOCUS")) { focus_link = std::min((int)links.size() - 1, atoi(getenv("BR_FOCUS"))); }
@@ -4615,14 +4623,13 @@ int main(int argc, char** argv) {
                   lb_last_rect_page = g_js_page;
                   lb_last_scroll = scroll_y; lb_last_nrects = g_js_rects.size();
                   js_push_rects(g_js_page, g_js_rects, scroll_y, topP.h);
-                  if (g_js_page && !loading) { string h9, n9, t9; js_collect_state(g_js_page, h9, n9, t9); if (!n9.empty()) { string d9 = resolve_url(cur_final, n9); if (d9 != cur_final) navigate(d9); } else if (!h9.empty()) js_rerender_from_html(h9, t9); } // 58
+                  { string h9, n9, t9; js_collect_state(g_js_page, h9, n9, t9); if (!n9.empty()) { string d9 = resolve_url(cur_final, n9); if (d9 != cur_final) navigate(d9); } else if (!h9.empty()) { LOG("lb59 push-collect rerender html=%zu scroll=%d", h9.size(), scroll_y); js_rerender_from_html(h9, t9); } } // 59
               } }
             js_apply_scroll_req();
             js_clear_state(g_js_page);
-            bool lb_pump_ran = js_drain_jobs(g_js_page);
-            if (js_pump_due(g_js_page)) lb_pump_ran = true;
+            bool lb_pump_ran = false; if (!loading) lb_pump_ran = js_drain_jobs(g_js_page); // 59
+            if (!loading && js_pump_due(g_js_page)) lb_pump_ran = true; // 59
             if (lb_pump_ran) {
-                js_apply_scroll_req(); // 58
                 string html, nav, ttl; js_collect_state(g_js_page, html, nav, ttl);
                 if (!nav.empty()) { string dest = resolve_url(cur_final, nav); if (dest != cur_final) navigate(dest); }
                 else if (!html.empty()) js_rerender_from_html(html, ttl);
