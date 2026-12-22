@@ -145,6 +145,12 @@ class Server:
             def do_GET(self):
                 u = self.record()
                 p, q = u.path, urllib.parse.parse_qs(u.query)
+                if p.startswith("/lbtest/") and ".." not in p:      # the JS fixtures in ../lbtest, served as real files
+                    fp = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", p[1:])
+                    if os.path.isfile(fp):
+                        ct = "text/javascript" if fp.endswith(".js") else ("application/json" if fp.endswith(".json") else "text/html; charset=utf-8")
+                        return self.send(open(fp, "rb").read(), ct)
+                    return self.send("not found", "text/plain", status=404)
                 if p == "/article.html": return self.send(page_article())
                 if p == "/form.html": return self.send(FORM)
                 if p == "/form2.html": return self.send(FORM2)
@@ -661,6 +667,178 @@ class TestProgress(Base):
         self.assertIn("HTTP 200", r.loaded[-1]["info"])
 
 
+class TestJavaScriptModules(Base):
+    """ES modules (lbtest/mod.html and lbtest/mod/*): imports, import maps, import(), top-level await, nomodule."""
+
+    def run_mod(self, **kw):
+        self.b.settings(js=1)
+        r = self.b.run(self.url("/lbtest/mod.html"), taps="w,w,w", **kw)
+        self.ok(r)
+        return r
+
+    def marks(self, r):
+        return re.findall(r"^\[js\] log: MODTEST (.*)$", r.log, re.M)
+
+    def test_static_and_relative_imports(self):
+        m = self.marks(self.run_mod())
+        self.assertIn("inline module: add=5", m)
+        self.assertIn("default+named: b:2 bee", m)          # ../a.js from lib/b.js, default + named
+        self.assertIn("live binding: counter=2", m)
+
+    def test_import_map_exact_prefix_and_alias(self):
+        m = self.marks(self.run_mod())
+        self.assertIn("importmap exact: vendor-main", m)
+        self.assertIn("importmap prefix: helper-from-prefix", m)
+        self.assertIn("importmap @app/: 42", m)
+
+    def test_module_instances_are_shared_and_cycles_work(self):
+        r = self.run_mod()
+        m = self.marks(r)
+        self.assertEqual(m.count("shared.js evaluated once"), 1)
+        self.assertIn("cycle: A>B>leaf", m)
+        self.assertEqual(r.log.count("/mod/shared.js ("), 1)  # fetched once
+
+    def test_dynamic_import_and_top_level_await(self):
+        m = self.marks(self.run_mod())
+        self.assertIn("dynamic import: dyn-loaded shared=2", m)   # same shared.js instance as the static import
+        self.assertIn("top-level await done", m)
+
+    def test_import_meta_and_strict_mode(self):
+        m = self.marks(self.run_mod())
+        self.assertIn("import.meta.url ends with test: true", m)
+        self.assertIn("module this is undefined: undefined", m)
+        self.assertIn("strict mode: true", m)
+
+    def test_external_module_script_runs_with_class_features(self):
+        self.assertIn("external module ok 42", self.marks(self.run_mod()))
+
+    def test_nomodule_scripts_are_skipped_and_classic_still_run(self):
+        m = self.marks(self.run_mod())
+        self.assertIn("classic ran", m)
+        self.assertFalse([x for x in m if x.startswith("FAIL")], m)
+
+    def test_failed_import_is_isolated(self):
+        r = self.run_mod()
+        self.assertIn("could not load module", r.log)
+        self.assertIn("does-not-exist.js", r.log)
+        self.assertNotIn("should not run", r.log)
+        self.assertIn("external module ok 42", self.marks(r))   # later scripts unaffected
+
+    def test_modules_are_not_fetched_when_js_is_off(self):
+        self.b.settings(js=0)
+        r = self.b.run(self.url("/lbtest/mod.html"))
+        self.ok(r)
+        self.assertEqual([p for p in self.srv.paths() if p.startswith("/lbtest/mod/")], [])
+
+
+class TestWebComponents(Base):
+    """Custom elements, shadow DOM, slots, <template>, TreeWalker, comments (lbtest/wc.html)."""
+
+    def marks(self):
+        self.b.settings(js=1)
+        r = self.b.run(self.url("/lbtest/wc.html"), taps="w,w,w,w")
+        self.ok(r)
+        self.assertIn("JS: 2 script(s), 0 error(s)", r.log)
+        return re.findall(r"^\[js\] log: WCTEST (.*)$", r.log, re.M)
+
+    def test_current_script(self):
+        self.assertIn("currentScript: src=[] tag=SCRIPT", self.marks())
+
+    def test_custom_elements_upgrade_and_attributes(self):
+        m = self.marks()
+        self.assertIn("upgrade existing: ctor,attr:title-text=Pre-parsed,attr:data-n=3", m)  # parsed attrs reach the element
+        self.assertIn("instance: true htmlelement=true shadow=true title=Pre-parsed", m)
+        self.assertIn("createElement upgraded: true connected=false", m)
+        self.assertIn("whenDefined resolved", m)
+
+    def test_lifecycle_callbacks(self):
+        m = self.marks()
+        self.assertIn("isConnected after append: true", m)
+        self.assertIn("disconnected fired: true", m)
+        self.assertTrue(any(x.startswith("events: ") and "connected" in x for x in m))
+
+    def test_shadow_dom_slots_and_composed_events(self):
+        m = self.marks()
+        self.assertIn("slot assigned: 1 default=1", m)
+        self.assertIn("composed event crossed shadow: host:ping", m)
+
+    def test_template_content_import_and_comments(self):
+        m = self.marks()
+        self.assertIn("template content kids=1 firstChild=LI comment=8 data= keep ", m)
+        self.assertIn("template not in light dom: true", m)
+        self.assertIn("rows=3 textContent=rowrowrow", m)
+        self.assertIn("fragment emptied: true", m)
+        self.assertIn("PI as comment: nodeType=8 data=?marker$1$", m)
+
+    def test_webcomponents_loader_feature_detection(self):
+        m = self.marks()                                    # the exact checks webcomponents-loader.js makes before deciding no polyfill is needed
+        self.assertIn("document.dispatchEvent: 1", m)
+        self.assertIn("native detection: true content=true", m)
+        self.assertIn("template clone ok: true", m)
+
+    def test_style_text_is_not_entity_escaped(self):
+        self.assertIn("style serialized raw: true", self.marks())
+
+    def test_compat_surface(self):
+        m = self.marks()
+        self.assertIn("compat: function,function,function,function,object,function,function,function,function,object", m)
+        self.assertIn("compat2: true 2 true:1 true false", m)
+        self.assertIn("window.dispatchEvent: 1", m)
+
+    def test_anchor_url_properties_and_url_dots(self):
+        m = self.marks()
+        self.assertIn("anchor props: /x/y|?q=1|#h|true|true|true", m)
+        self.assertIn("anchor dot: /lbtest/", m)
+        self.assertIn("url dots: /c/ /c/ /c/", m)
+        self.assertIn("document.getRootNode: true shadow host: true", m)
+
+    def test_unhandled_rejections_are_logged(self):
+        self.b.settings(js=1)
+        r = self.b.run(self.url("/lbtest/rej.html"), taps="w,w")
+        self.ok(r)
+        self.assertIn("unhandled rejection: Error: unhandled-marker-xyz", r.log)
+        self.assertIn("unhandled rejection: TypeError: async-marker-123", r.log)
+        self.assertNotIn("handled-marker-abc", r.log)
+
+    def test_document_queries_see_only_the_light_dom(self):
+        self.assertIn("light-dom queries: slots=0 shadowSlots=3 h3=0 detached=0 rows=3 byId=true", self.marks())
+
+    def test_component_css_is_translated_for_litehtml(self):
+        self.b.settings(js=1, css=1)
+        r = self.b.run(self.url("/lbtest/cssdiet.html"), taps="w,w")
+        self.ok(r)
+        dom = self.b.read("last_js_dom.html")
+        self.assertIn("body{margin:0}", dom)                       # the page's own <style> survives the re-render
+        self.assertIn("css-host{display:block;color:#0a6}", dom)   # :host -> tag, var() resolved from the page's :root
+        self.assertIn("css-host.big{font-size:2em}", dom)
+        self.assertIn(".a > .b{margin:4px}", dom)                  # var() with a defined value; child combinator not entity-escaped
+        self.assertIn(".c{padding:7px}", dom)                      # var() fallback
+        self.assertIn("css-host span{color:blue}", dom)            # ::slotted scoped to its host
+        for gone in ("@keyframes", "@font-face", ":host", "::part", "var("):
+            self.assertNotIn(gone, dom)
+        self.assertEqual(dom.count("css-host{display:block"), 1)   # five instances, one copy of the component CSS
+
+    def test_treewalker_and_text_content(self):
+        m = self.marks()
+        self.assertIn("treewalker: p,#c1,i,#c2", m)
+        self.assertIn("textContent skips comments: ab", m)
+
+
+class TestObserversAndGeometry(Base):
+    """IntersectionObserver and layout rectangles after JS re-renders (lbtest/infinite.html)."""
+
+    def test_load_more_marker_only_fires_when_scrolled_into_view(self):
+        self.b.settings(js=1, css=1)
+        r = self.b.run(self.url("/lbtest/infinite.html"), taps=",".join(["w"] * 90))
+        self.ok(r)
+        m = re.findall(r"^\[js\] log: INFTEST (.*)$", r.log, re.M)
+        # element rectangles are attached to the right elements after a re-render (a re-render job used to mis-map every one of them)
+        self.assertIn("rects: list{top=8,h=1600} sentinel{top=1608,h=12} firstRow=8/40 lastRow=1568/40", m)
+        # the marker is far below the viewport: nothing may load while idle (it used to load forever), then exactly one batch once it is reached
+        self.assertIn("idle loads=0 rows=40", m)
+        self.assertIn("after scrolling to the bottom loads=1 rows=80", m)
+
+
 # --------------------------------------------------------------------------------------------------------------
 def main():
     global BINARY, FONTS, KEEP, SERVER
@@ -677,7 +855,7 @@ def main():
         sys.exit("binary not found: %s\nBuild one first: tests/build_native.sh (or pass --binary)" % BINARY)
     loader = unittest.TestLoader()
     suite = unittest.TestSuite()
-    for cls in (TestBasics, TestHomeAndBookmarks, TestSettingsAndDataSaving, TestZoom, TestForms, TestCookies, TestBookMode, TestSafetyAndLimits, TestProgress):
+    for cls in (TestBasics, TestHomeAndBookmarks, TestSettingsAndDataSaving, TestZoom, TestForms, TestCookies, TestBookMode, TestSafetyAndLimits, TestProgress, TestJavaScriptModules, TestWebComponents, TestObserversAndGeometry):
         for name in loader.getTestCaseNames(cls):
             if not a.pattern or a.pattern.lower() in (cls.__name__ + "." + name).lower():
                 suite.addTest(cls(name))

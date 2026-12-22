@@ -336,6 +336,8 @@ try{
         var en=entries[i];
         if(en.target && en.target.id==="io-visible" && en.isIntersecting){
           report("res-io", "51 IntersectionObserver visible", true, "io-visible intersecting=YES");
+        } else if(en.target && en.target.id==="io-visible"){
+          reportPending("res-io", "51 IntersectionObserver visible", "waiting - scroll IO visible target into view");
         } else if(en.target && en.target.id==="io-lazy"){
           if(en.isIntersecting) report("res-io-lazy", "51 IntersectionObserver lazy", true, "io-lazy intersecting=YES after scroll");
           else reportPending("res-io-lazy", "51 IntersectionObserver lazy", "waiting - scroll LAZY TARGET into view");
