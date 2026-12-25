@@ -1,4 +1,4 @@
-# Lite Browser (v0.0.3) - dual-screen light no-javascript web browser for BananaOS / PortMaster
+# Lite Browser (v0.0.4) - dual-screen light no-javascript web browser for BananaOS / PortMaster
 
 The top screen displays content, the bottom screen displays a keyboard. Swap screens to scroll pages. Use Book mode in order to hold it like a book and read web pages. Download files to your device [they go to ports/litebrowser/downloads] and use History to go to previous pages if you want.
 
@@ -87,6 +87,7 @@ See `tests/README.md`.
 `BR_SWAP_AB=1`, `BR_HOME=<url>`, `BR_IMAGES=0`, `BR_COOKIES=0`, `BR_CA=<cacert.pem>`, `BR_MEM_MB=<n>` (heap cap in MB). Desktop test: `SDL_VIDEODRIVER=x11 BR_WINDOW=2048x768 ./litebrowser`.
 
 ## Change log
+v0.0.4 - added experimental javascript support.
 v0.0.3 - added screenshot functionality and portmaster screenshot/gameinfo xml
 v0.0.2 - added color options to no-stylesheet browsing, book mode tweak
 v0.0.1 - First public release.
