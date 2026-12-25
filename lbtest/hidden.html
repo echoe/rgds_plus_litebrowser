@@ -1,0 +1,6 @@
+<!DOCTYPE html><html><head><meta charset="utf-8"><title>hidden</title></head><body><x-nav></x-nav>
+<script>
+class XNav extends HTMLElement{ constructor(){ super(); var sr=this.attachShadow({mode:"open"});
+  sr.innerHTML='<style>nav.hide-search .search-menu{display:none} .wrap{padding:4px}</style><div class="wrap"><nav class="hide-search"><ul class="search-menu"><li><input id="search-input" type="text" placeholder="Search"></li></ul></nav><p id="visible">always here</p></div>'; } }
+customElements.define("x-nav", XNav);
+</script></body></html>

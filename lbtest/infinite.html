@@ -1,0 +1,14 @@
+<!DOCTYPE html><html><head><meta charset="utf-8"><title>infinite scroll</title></head><body>
+<div id="list"></div><div id="sentinel" style="height:12px">load more sentinel</div>
+<script>
+var list=document.getElementById("list"), loads=0, rows=0;
+function add(n){ for(var i=0;i<n;i++){ var p=document.createElement("p"); p.style.cssText="height:40px;margin:0"; p.textContent="row "+(++rows); list.appendChild(p); } }
+add(40);
+var io=new IntersectionObserver(function(es){ es.forEach(function(e){ if(e.isIntersecting){ loads++; console.log("INFTEST load #"+loads+" rows="+rows+" ratio="+e.intersectionRatio); add(40); } }); }, {rootMargin:"0px"});
+io.observe(document.getElementById("sentinel"));
+setTimeout(function(){ function R(id){ var r=document.getElementById(id).getBoundingClientRect(); return id+"{top="+Math.round(r.top)+",h="+Math.round(r.height)+"}"; }
+  console.log("INFTEST rects: "+R("list")+" "+R("sentinel")+" firstRow="+Math.round(list.firstElementChild.getBoundingClientRect().top)+"/"+Math.round(list.firstElementChild.getBoundingClientRect().height)+" lastRow="+Math.round(list.lastElementChild.getBoundingClientRect().top)+"/"+Math.round(list.lastElementChild.getBoundingClientRect().height)); }, 3500);
+setTimeout(function(){ console.log("INFTEST idle loads="+loads+" rows="+rows); }, 4000);
+setTimeout(function(){ window.scrollTo(0, 99999); }, 4500);
+setTimeout(function(){ console.log("INFTEST after scrolling to the bottom loads="+loads+" rows="+rows); }, 9000);
+</script></body></html>

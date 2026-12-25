@@ -1,0 +1,79 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>Web components test</title>
+<script>window.__cs = document.currentScript ? "src=[" + document.currentScript.src + "] tag=" + document.currentScript.tagName : "null";</script>
+</head><body>
+<h1>Web components</h1>
+<fancy-box title-text="Pre-parsed" data-n="3"><em slot="note">the note</em><span>default slotted</span></fancy-box>
+<ul id="rows"></ul>
+<script>
+var log=function(m){ console.log("WCTEST "+m); };
+log("currentScript: "+window.__cs);
+var events=[];
+class FancyBox extends HTMLElement {
+  static get observedAttributes(){ return ["title-text","data-n"]; }
+  constructor(){ super(); events.push("ctor"); this.attachShadow({mode:"open"}); this.shadowRoot.innerHTML='<div class="frame"><h3 id="t"></h3><slot name="note"></slot>|<slot></slot><slot name="empty">fallback</slot></div>'; }
+  attributeChangedCallback(n,o,v){ events.push("attr:"+n+"="+v); if(n==="title-text") this.shadowRoot.getElementById("t").textContent=v; }
+  connectedCallback(){ events.push("connected"); }
+  disconnectedCallback(){ events.push("disconnected"); }
+}
+log("define before: "+(customElements.get("fancy-box")===undefined));
+var wd=customElements.whenDefined("fancy-box").then(function(){ log("whenDefined resolved"); });
+customElements.define("fancy-box", FancyBox);
+log("upgrade existing: "+events.join(","));
+var fb=document.querySelector("fancy-box");
+log("instance: "+(fb instanceof FancyBox)+" htmlelement="+(fb instanceof HTMLElement)+" shadow="+!!fb.shadowRoot+" title="+fb.shadowRoot.getElementById("t").textContent);
+log("slot assigned: "+fb.shadowRoot.querySelector("slot[name=note]").assignedElements().length+" default="+fb.shadowRoot.querySelectorAll("slot")[1].assignedNodes().length);
+var made=document.createElement("fancy-box"); log("createElement upgraded: "+(made instanceof FancyBox)+" connected="+made.isConnected);
+made.setAttribute("title-text","Made"); document.body.appendChild(made);
+Promise.resolve().then(function(){ return Promise.resolve(); }).then(function(){
+  log("events: "+events.join(","));
+  log("isConnected after append: "+made.isConnected);
+  document.body.removeChild(made);
+}).then(function(){ return Promise.resolve(); }).then(function(){
+  log("disconnected fired: "+(events.indexOf("disconnected")>=0));
+});
+// template + importNode + clone + comments
+var tpl=document.createElement("template"); tpl.id="tpl"; tpl.innerHTML='<li class="row"><!-- keep --><b>row</b></li>'; document.body.appendChild(tpl);
+log("template content kids="+tpl.content.childNodes.length+" firstChild="+tpl.content.firstChild.tagName+" comment="+tpl.content.firstChild.firstChild.nodeType+" data="+tpl.content.firstChild.firstChild.data);
+log("template not in light dom: "+(tpl.childNodes.length===0));
+for(var i=0;i<3;i++){ var row=document.importNode(tpl.content,true); document.getElementById("rows").appendChild(row); }
+log("rows="+document.getElementById("rows").children.length+" textContent="+document.getElementById("rows").textContent);
+log("fragment emptied: "+(tpl.content.childNodes.length===1));
+// TreeWalker over comments and elements
+var host=document.createElement("div"); host.innerHTML="<p>a<!--c1--><i>b</i></p><!--c2-->";
+var tw=document.createTreeWalker(host,129), seen=[], n; while((n=tw.nextNode())) seen.push(n.nodeType===8?"#"+n.data:n.tagName.toLowerCase());
+log("treewalker: "+seen.join(","));
+log("textContent skips comments: "+host.textContent);
+// event listener objects + composed bubbling out of a shadow root
+var heard=[]; fb.addEventListener("ping",{handleEvent:function(e){ heard.push("host:"+e.type); }});
+fb.shadowRoot.getElementById("t").dispatchEvent(new CustomEvent("ping",{bubbles:true,composed:true}));
+log("composed event crossed shadow: "+heard.join(","));
+// processing-instruction style markers (what Lit uses) parse as comments
+var pi=document.createElement("div"); pi.innerHTML="x<?marker$1$>y"; log("PI as comment: nodeType="+pi.childNodes[1].nodeType+" data="+pi.childNodes[1].data);
+// what webcomponents-loader.js does: feature-detect native support, then fire WebComponentsReady on document
+var got=0; document.addEventListener("WebComponentsReady",function(){ got++; });
+document.dispatchEvent(new CustomEvent("WebComponentsReady",{bubbles:true}));
+log("document.dispatchEvent: "+got);
+log("native detection: "+('attachShadow' in Element.prototype && 'getRootNode' in Element.prototype)+" content="+('content' in document.createElement('template')));
+log("template clone ok: "+(function(){ var t=document.createElement('template'); if(!(t.content.cloneNode() instanceof DocumentFragment)) return false; var t2=document.createElement('template'); t2.content.appendChild(document.createElement('div')); t.content.appendChild(t2); var c=t.cloneNode(true); return c.content.childNodes.length>0 && c.content.firstChild.content.childNodes.length>0; })());
+// raw-text elements must not be entity-escaped when the DOM is re-serialized for drawing
+var sty=document.createElement("style"); sty.textContent='ul > li { color: red } .x::after { content: "a & b" }'; document.body.appendChild(sty);
+log("style serialized raw: "+(sty.outerHTML.indexOf("ul > li")>0 && sty.outerHTML.indexOf("a & b")>0));
+// compatibility surface frameworks assume
+log("compat: "+[typeof Image, typeof AbortController, typeof TextEncoder, typeof structuredClone, typeof Intl, typeof requestIdleCallback, typeof window.dispatchEvent, typeof performance.mark, typeof DOMParser, typeof document.fonts].join(","));
+log("compat2: "+(new TextDecoder().decode(new TextEncoder().encode("h\u00e9llo \u2713"))==="h\u00e9llo \u2713")+" "+structuredClone({a:[1,{b:2}]}).a[1].b+" "+(function(){ var c=new AbortController(), n=0; c.signal.addEventListener("abort",function(){ n++; }); c.abort(); c.abort(); return c.signal.aborted+":"+n; })()+" "+(document.createElement("input") instanceof HTMLInputElement)+" "+(document.createElement("div") instanceof HTMLInputElement));
+var wgot=0; window.addEventListener("ping2",function(){ wgot++; }); window.dispatchEvent(new Event("ping2")); log("window.dispatchEvent: "+wgot);
+// URL plumbing the router relies on: anchors resolve and expose pathname/search/hash, "." keeps a trailing slash
+var an=document.createElement("a"); an.href="../x/y?q=1#h";
+log("anchor props: "+an.pathname+"|"+an.search+"|"+an.hash+"|"+(an.host===location.host)+"|"+(an.origin===location.origin)+"|"+(an.href===location.origin+"/x/y?q=1#h"));
+var dot=document.createElement("a"); dot.href="."; log("anchor dot: "+dot.pathname);
+log("url dots: "+new URL(".","https://a.b/c/d").pathname+" "+new URL("..","https://a.b/c/d/e").pathname+" "+new URL("./","https://a.b/c/d").pathname);
+log("document.getRootNode: "+(document.getRootNode()===document)+" shadow host: "+(fb.shadowRoot.getRootNode().host===fb));
+// document-level queries only see the light DOM (a router-slot found itself "above" itself through the shadow tree and never rendered)
+var det=document.createElement("section"); det.innerHTML='<em class="zz">x</em>';
+log("light-dom queries: slots="+document.querySelectorAll("slot").length+" shadowSlots="+fb.shadowRoot.querySelectorAll("slot").length+" h3="+document.getElementsByTagName("h3").length+" detached="+document.querySelectorAll(".zz").length+" rows="+document.querySelectorAll("li.row").length+" byId="+(document.getElementById("t")===null));
+// events carry composedPath() (the popover polyfill calls it on every document click) and cross shadow boundaries in it
+var cp=[]; document.addEventListener("click",function(e){ cp.push(e.composedPath().length); });
+fb.shadowRoot.getElementById("t").dispatchEvent(new Event("click",{bubbles:true,composed:true}));
+log("composedPath: "+(cp.length===1 && cp[0]>=5));
+</script></body></html>

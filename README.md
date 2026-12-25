@@ -72,13 +72,13 @@ Plain HTML forms work (GET, POST and multipart POST). The same in every mode (ta
 - Sites that need JavaScript to draw themselves or to log in (Reddit and similar) won't work. Plain-HTML sites do.
 
 ## Limits
-- No JavaScript, video, SVG or webp. No `<select multiple>`; tapping a `<label>` doesn't toggle its checkbox (tap the box).
+- JavaScript is experimental and off by default (Settings). Classic scripts, ES modules (`import`/`export`, `<script type="module">`, import maps, dynamic `import()`, top-level await) run; custom elements, shadow DOM (flattened into the page when drawn), slots, `<template>`, `TreeWalker` and Lit-style components work. `<template>` written in page markup is dropped by litehtml before scripts see it. No video, SVG or webp. No `<select multiple>`; tapping a `<label>` doesn't toggle its checkbox (tap the box).
 - DejaVu fonts only (sans, serif, mono): no CJK, no italics.
 - HTTPS needs a sane device clock (otherwise set `BR_INSECURE=1`, or fix the time).
 - Page and images load in a background thread; at most 80 images / 30 s per page.
 
 ## Tests
-`tests/` has an end-to-end test suite (51 tests: bookmarks, settings and data saving, zoom, forms and uploads, cookies, book mode, the safety limits and
+`tests/` has an end-to-end test suite (82 tests, including the ES-module and web-component fixtures in `lbtest/`: bookmarks, settings and data saving, zoom, forms and uploads, cookies, book mode, the safety limits and
 progress). It runs the real browser headless against its own local test server: `cd tests && bash build_native.sh && python3 run_tests.py`.
 See `tests/README.md`.
 
