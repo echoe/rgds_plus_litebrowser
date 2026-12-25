@@ -1,0 +1,6 @@
+<!DOCTYPE html><html><head><meta charset="utf-8"><title>rejections</title></head><body>
+<script>
+Promise.reject(new Error("unhandled-marker-xyz"));                       // nobody handles this: must be reported
+Promise.reject(new Error("handled-marker-abc")).catch(function(){});     // handled: must not be
+(async function(){ throw new TypeError("async-marker-123"); })();        // unawaited async function failing (what hid the router bug)
+</script></body></html>

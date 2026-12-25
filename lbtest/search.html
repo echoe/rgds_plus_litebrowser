@@ -1,0 +1,21 @@
+<!DOCTYPE html><html><head><meta charset="utf-8"><title>JS search box</title></head><body>
+<h1>Site</h1><x-search-bar></x-search-bar>
+<script>
+// Same shape as archive.org's top-nav search: a bar component containing a text-input component, each with its own shadow root and
+// no <form>. Enter is heard on the inner input and re-announced as a composed event; the button is a second way in.
+class XInput extends HTMLElement {
+  constructor(){ super(); var sr=this.attachShadow({mode:"open"}); sr.innerHTML='<div id="container"><input type="search" id="i" placeholder="Search"></div>';
+    var inp=sr.getElementById("i"), self=this;
+    inp.addEventListener("keyup", function(e){ if(e.key==="Enter") self.dispatchEvent(new CustomEvent("enterKeyPressed",{detail:{value:inp.value},bubbles:true,composed:true})); });
+  }
+}
+customElements.define("x-input", XInput);
+class XBar extends HTMLElement {
+  constructor(){ super(); var sr=this.attachShadow({mode:"open"}); sr.innerHTML='<x-input id="si"></x-input> <button id="go">Search now</button>';
+    var self=this; sr.getElementById("si").addEventListener("enterKeyPressed", function(e){ self.search(e.detail.value); });
+    sr.getElementById("go").addEventListener("click", function(){ self.search(sr.getElementById("si").shadowRoot.getElementById("i").value); });
+  }
+  search(v){ location.href = "/lbtest/search-result.html?query=" + encodeURIComponent(v); }
+}
+customElements.define("x-search-bar", XBar);
+</script></body></html>

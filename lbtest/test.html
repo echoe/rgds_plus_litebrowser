@@ -1,0 +1,612 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>LiteBrowser Compat Test</title>
+<script src="https://www.googletagmanager.com/gtm.js?id=LBTEST"></script>
+<style>
+body{font-family:monospace}
+li{margin:5px 0}
+input,select,button{font-size:16px}
+</style>
+</head>
+<body>
+<h1>LiteBrowser Compat Test - Stages 51/52/53</h1>
+<p id="status-line">booting...</p>
+<p id="summary">[PENDING] summary: waiting</p>
+
+<h2>Results</h2>
+<ul id="results">
+<li id="res-selector">PENDING 51 selectors</li>
+<li id="res-dataset">PENDING 51 dataset</li>
+<li id="res-matches">PENDING 51 matches/closest/contains</li>
+<li id="res-traversal">PENDING 51 traversal</li>
+<li id="res-clone">PENDING 51 cloneNode</li>
+<li id="res-insertapi">PENDING 51 insertAdjacent/prepend/before/after/replaceWith</li>
+<li id="res-eventdispatch">PENDING 51 dispatchEvent/bubbling/CustomEvent</li>
+<li id="res-geometry-load">PENDING 51 geometry on load</li>
+<li id="res-geometry-click">PENDING 51/52 geometry on click + elementFromPoint</li>
+<li id="res-io">PENDING 51 IntersectionObserver visible</li>
+<li id="res-io-lazy">PENDING 51 IntersectionObserver lazy - manual scroll</li>
+<li id="res-observers">PENDING 51 MutationObserver/ResizeObserver</li>
+<li id="res-raf">PENDING 51 requestAnimationFrame</li>
+<li id="res-env">PENDING 51 environment APIs</li>
+<li id="res-scrollapi">PENDING 51 scrollTo/scrollIntoView - manual</li>
+<li id="res-attrspreserve">PENDING 52 attributes preserved after rerender</li>
+<li id="res-module">PENDING 52 import-free type=module script</li>
+<li id="res-tracker">PENDING 52 tracker script skipped - check about:jslog</li>
+<li id="res-inputlistener">PENDING 52 input event while typing - manual</li>
+<li id="res-changeevent">PENDING 52 change events - manual via submit</li>
+<li id="res-fieldsync">PENDING 52 field sync before click - manual</li>
+<li id="res-fieldpreserve">PENDING 52 field preserved after rerender - manual</li>
+<li id="res-submit">PENDING 52 submit + preventDefault - manual</li>
+<li id="res-scrollpreserve">PENDING 52 scroll preserved on rerender - manual</li>
+<li id="res-storage">PENDING 53 localStorage/sessionStorage</li>
+<li id="res-cookie">PENDING 53 document.cookie</li>
+<li id="res-fetchjson">PENDING 53 fetch JSON</li>
+<li id="res-fetchtext">PENDING 53 fetch text + headers</li>
+<li id="res-xhr">PENDING 53 XMLHttpRequest</li>
+<li id="res-respctor">PENDING 53 Headers/Request/Response</li>
+<li id="res-console">PENDING 53 console markers - check about:jslog</li>
+<li id="res-jslog">PENDING 53 about:jslog page - manual</li>
+</ul>
+
+<h2>Manual steps</h2>
+<ol>
+<li>Wait at least 4 seconds after loading. Automatic rerenders should settle.</li>
+<li>Tap <b>Run geometry check</b>. Its row should report a non-zero rect and a non-null elementFromPoint hit.</li>
+<li>Scroll to the LAZY TARGET near the bottom and wait 1 second. The lazy IntersectionObserver row should pass.</li>
+<li>In the form: type <b>hello52</b> in Name, tick Agree, choose Beta, then tap <b>Read fields now</b>. The readout must show those exact values, the mirror should update, and Name must still contain hello52 after the rerender.</li>
+<li>Tap <b>Submit form</b>. The submit row should pass and the URL must not gain a query string or reload the page.</li>
+<li>While still scrolled to the LAZY TARGET, tap the lower <b>Force rerender</b> button. You must stay at the same scroll place.</li>
+<li>Tap <b>Scroll to top</b>, then later <b>Scroll to geometry box</b>. The page should jump accordingly.</li>
+<li>Open Settings and then <b>JavaScript log</b>. Look for <b>LBTEST console marker</b>, <b>LBTEST caught expected error</b>, and <b>skipped tracker</b>. Apart from the expected caught error, there should be no [js] error lines.</li>
+<li>Reload this page. Storage and cookie rows should say the earlier values were found again.</li>
+</ol>
+
+<h2>Stage 51 fixtures</h2>
+<ul id="list51"><li class="item">one</li><li class="item">two</li><li class="item special">three</li></ul>
+<div id="outer51" class="outer51"><span id="inner51" class="inner51">inner</span> <span id="empty-test"></span></div>
+<p><span id="sib1">S1</span><span id="sib2">S2</span><span id="sib3">S3</span></p>
+<div id="ds" data-id="ds1" data-name="alice52" data-count="7">dataset fixture</div>
+<div id="persist-attrs" data-id="persist123" aria-label="persist-me" title="t52" class="keepme">attribute persistence fixture</div>
+<p><input id="disabled-test" type="text" disabled value="x"></p>
+<div id="geom-box"><span id="geom-inner">GEOMETRY BOX</span></div>
+<p>
+<button id="geom-btn" type="button">Run geometry check</button>
+<button id="scroll-geom-btn" type="button">Scroll to geometry box</button>
+</p>
+<p id="io-visible">IO visible target</p>
+<div id="clone-src"><b>clone-original</b></div>
+<div id="clone-park">clone park:</div>
+<div id="sandbox51">sandbox<span id="sb-marker">M</span></div>
+<p id="replace-me">replace-me</p>
+<div id="ping-parent"><span id="ping-child">ping child (custom event bubbles to parent)</span></div>
+<div id="obs-target">obs-target</div>
+
+<h2>Stage 52 form</h2>
+<form id="form1" action="" method="get">
+<p>Name: <input id="name-input" name="q" type="text" value="initial52"></p>
+<p><input id="agree" name="agree" type="checkbox"> Agree</p>
+<p>Choice:
+<select id="choice" name="choice">
+<option value="alpha">Alpha</option>
+<option value="beta">Beta</option>
+<option value="gamma">Gamma</option>
+</select>
+</p>
+<p><input id="go-btn" type="submit" value="Submit form"></p>
+</form>
+<p>Mirror: <span id="mirror">mirror-empty</span></p>
+<p>Change mirror: <span id="change-mirror">change-empty</span></p>
+<p><button id="read-fields" type="button">Read fields now</button></p>
+<p id="readout">readout-empty</p>
+<p id="module-result">module-pending</p>
+<p>
+<button id="force-rerender" type="button">Force rerender</button>
+<button id="force-rerender-2" type="button">Force rerender</button>
+count <span id="rerender-count">0</span>
+</p>
+<p><button id="scroll-top" type="button">Scroll to top</button></p>
+
+<p>filler 1</p><p>filler 2</p><p>filler 3</p><p>filler 4</p>
+<p>filler 5</p><p>filler 6</p><p>filler 7</p><p>filler 8</p>
+<p>filler 9</p><p>filler 10</p><p>filler 11</p><p>filler 12</p>
+<h2>Stage 51 lazy-loaded target</h2>
+<p id="io-lazy">LAZY TARGET - scroll to here, then wait</p>
+
+<script type="module">
+var m = document.getElementById("module-result");
+if (m && m.textContent !== "module-ok PASS") m.textContent = "module-ok PASS";
+</script>
+
+<script>
+function el(id){ return document.getElementById(id); }
+function txt(n){ return n ? (n.textContent || "") : "null"; }
+function setText(n,t){ if(n && txt(n) !== t) n.textContent = t; }
+function setTextById(id,t){ setText(el(id), t); }
+function qsa(sel){ try { return document.querySelectorAll(sel); } catch(e){ return []; } }
+function qsaLen(sel){ var a=qsa(sel); return a && a.length ? a.length : 0; }
+function recalc(){
+  var items=qsa("#results li"), p=0, f=0, pe=0;
+  for(var i=0;i<items.length;i++){
+    var t=txt(items[i]);
+    if(t.indexOf("[PASS]")===0) p++;
+    else if(t.indexOf("[FAIL]")===0) f++;
+    else pe++;
+  }
+  setTextById("summary", (f ? "[FAIL] " : "[PASS] ") + "summary: " + p + " pass, " + f + " fail, " + pe + " pending/manual");
+}
+function report(id,label,pass,detail){
+  setTextById(id, (pass ? "[PASS] " : "[FAIL] ") + label + ": " + detail);
+  recalc();
+}
+function reportPending(id,label,detail){
+  var n=el(id); if(!n) return;
+  var t=txt(n);
+  if(t.indexOf("PENDING")===0 || t.indexOf("[FAIL]")===0 || t.indexOf("[PENDING]")===0){
+    setText(n, "[PENDING] " + label + ": " + detail);
+    recalc();
+  }
+}
+
+/* ---------- Stage 51: selectors ---------- */
+try{
+  var fails=[];
+  function chk(cond,label){ if(!cond) fails.push(label); }
+  chk(qsaLen("#list51 > li.item")===3, "child count="+qsaLen("#list51 > li.item"));
+  chk(qsaLen("#list51 li + li")===2, "adjacent count="+qsaLen("#list51 li + li"));
+  chk(qsaLen("#list51 li ~ li.special")===1, "sibling count="+qsaLen("#list51 li ~ li.special"));
+  chk(qsaLen("#list51 li:first-child")===1, "first-child");
+  chk(qsaLen("#list51 li:last-child")===1, "last-child");
+  chk(qsaLen("#list51 li:nth-child(2)")===1, "nth-child(2)");
+  chk(qsaLen("#list51 li:nth-child(odd)")===2, "nth-child(odd)="+qsaLen("#list51 li:nth-child(odd)"));
+  chk(qsaLen("#list51 li:not(.special)")===2, ":not="+qsaLen("#list51 li:not(.special)"));
+  chk(qsaLen("#list51 li:is(.special)")===1, ":is="+qsaLen("#list51 li:is(.special)"));
+  chk(qsaLen("[data-name='alice52']")===1, "attr selector");
+  chk(qsaLen("#empty-test:empty")===1, ":empty");
+  chk(qsaLen("input:disabled")>=1, ":disabled");
+  report("res-selector", "51 selectors", fails.length===0,
+    fails.length ? fails.join("; ") : "child/+/~, first/last/nth/odd/not/is/attr/empty/disabled all OK");
+}catch(e){ report("res-selector", "51 selectors", false, "exception: " + e); }
+
+/* ---------- Stage 51: dataset, matches, closest ---------- */
+try{
+  var ds=el("ds");
+  var dsOk = ds && ds.dataset && ds.dataset.name==="alice52" && ds.dataset.count==="7";
+  if(ds && ds.getAttribute("data-count")!=="8") ds.dataset.count="8";
+  dsOk = dsOk && ds.getAttribute("data-count")==="8" && ds.getAttribute("data-name")==="alice52";
+  report("res-dataset", "51 dataset", !!dsOk,
+    "dataset.name=" + (ds && ds.dataset ? ds.dataset.name : "null") +
+    " dataset.count=" + (ds && ds.dataset ? ds.dataset.count : "null") +
+    " data-count attr=" + (ds ? ds.getAttribute("data-count") : "null"));
+}catch(e){ report("res-dataset", "51 dataset", false, "exception: " + e); }
+
+try{
+  var inner=el("inner51"), outer=el("outer51");
+  var cl = inner && inner.closest ? inner.closest("div.outer51") : null;
+  var mOk = inner && inner.matches && inner.matches(".inner51") && inner.matches("span#inner51");
+  var cOk = cl && txt(cl)===txt(outer);
+  var containsOk = outer && outer.contains ? outer.contains(inner) : false;
+  report("res-matches", "51 matches/closest/contains", !!(mOk && cOk && containsOk),
+    "matches=" + mOk + " closestOuter=" + cOk + " contains=" + containsOk);
+}catch(e){ report("res-matches", "51 matches/closest/contains", false, "exception: " + e); }
+
+/* ---------- Stage 51: traversal ---------- */
+try{
+  var list=el("list51"), s2=el("sib2");
+  var tOk = list && s2 &&
+    list.firstElementChild && txt(list.firstElementChild)==="one" &&
+    list.lastElementChild && txt(list.lastElementChild)==="three" &&
+    list.childElementCount===3 &&
+    s2.nextElementSibling && s2.nextElementSibling.id==="sib3" &&
+    s2.previousElementSibling && s2.previousElementSibling.id==="sib1";
+  report("res-traversal", "51 traversal", !!tOk,
+    "first=" + (list && list.firstElementChild ? txt(list.firstElementChild) : "null") +
+    " last=" + (list && list.lastElementChild ? txt(list.lastElementChild) : "null") +
+    " count=" + (list ? list.childElementCount : "null") +
+    " next=" + (s2 && s2.nextElementSibling ? s2.nextElementSibling.id : "null") +
+    " prev=" + (s2 && s2.previousElementSibling ? s2.previousElementSibling.id : "null"));
+}catch(e){ report("res-traversal", "51 traversal", false, "exception: " + e); }
+
+/* ---------- Stage 51: cloneNode ---------- */
+try{
+  var src=el("clone-src"), park=el("clone-park"), copy=el("clone-copy");
+  if(!copy && src && park && src.cloneNode){
+    var c=src.cloneNode(true);
+    if(c){ c.setAttribute("id", "clone-copy"); park.appendChild(c); }
+    copy=el("clone-copy");
+  }
+  var cOk = copy && txt(copy).indexOf("clone-original")>=0;
+  report("res-clone", "51 cloneNode", !!cOk, cOk ? "deep clone exists with original text" : "clone-copy missing or wrong text");
+}catch(e){ report("res-clone", "51 cloneNode", false, "exception: " + e); }
+
+/* ---------- Stage 51: insertion APIs ---------- */
+try{
+  var sb=el("sandbox51"), marker=el("sb-marker");
+  if(sb && marker){
+    if(!el("sb-first")) sb.insertAdjacentHTML("afterbegin", "<span id='sb-first'>FIRST</span>");
+    if(!el("sb-last")) sb.insertAdjacentHTML("beforeend", "<span id='sb-last'>LAST</span>");
+    if(!el("sb-before")) marker.insertAdjacentHTML("beforebegin", "<span id='sb-before'>BEFORE</span>");
+    if(!el("sb-after")) marker.insertAdjacentHTML("afterend", "<span id='sb-after'>AFTER</span>");
+    if(txt(sb).indexOf("PREPENDTEXT")<0) sb.prepend("PREPENDTEXT ");
+    if(txt(sb).indexOf("AFTERTEXT")<0) marker.after("AFTERTEXT ");
+    if(!el("sb-before-el")){
+      var b=document.createElement("b");
+      if(b){ b.setAttribute("id", "sb-before-el"); b.textContent="BEFOREEL"; marker.before(b); }
+    }
+    if(el("replace-me")){
+      var rm=el("replace-me"), rb=document.createElement("b");
+      rb.setAttribute("id", "replaced"); rb.textContent="REPLACED";
+      rm.replaceWith(rb);
+    }
+  }
+  var sbTxt = txt(el("sandbox51"));
+  var sbOk = !!(el("sb-first") && el("sb-last") && el("sb-before") && el("sb-after") &&
+    el("sb-before-el") && el("replaced") && !el("replace-me") &&
+    sbTxt.indexOf("PREPENDTEXT")>=0 && sbTxt.indexOf("AFTERTEXT")>=0);
+  report("res-insertapi", "51 insertAdjacent/prepend/before/after/replaceWith", sbOk,
+    sbOk ? "all insertion markers present, replace-me replaced" :
+      "first=" + !!el("sb-first") + " last=" + !!el("sb-last") +
+      " before=" + !!el("sb-before") + " after=" + !!el("sb-after") +
+      " beforeEl=" + !!el("sb-before-el") + " replaced=" + !!el("replaced") +
+      " oldStill=" + !!el("replace-me"));
+}catch(e){ report("res-insertapi", "51 insertAdjacent/prepend/before/after/replaceWith", false, "exception: " + e); }
+
+/* ---------- Stage 51: dispatchEvent, bubbling, CustomEvent ---------- */
+try{
+  var pingParent=el("ping-parent"), pingChild=el("ping-child"), pingSeen=false;
+  if(pingParent && pingParent.addEventListener){
+    pingParent.addEventListener("lbping", function(e){
+      pingSeen=true;
+      report("res-eventdispatch", "51 dispatchEvent/bubbling/CustomEvent", true,
+        "parent saw lbping, detail=" + (e.detail || "none") +
+        " target=" + (e.target && e.target.id ? e.target.id : "?"));
+    });
+  }
+  var ev=null;
+  try{ ev=new globalThis.CustomEvent("lbping", {bubbles:true, detail:"d51"}); }
+  catch(e2){ ev=new globalThis.Event("lbping", {bubbles:true}); }
+  if(pingChild && pingChild.dispatchEvent) pingChild.dispatchEvent(ev);
+  if(!pingSeen) report("res-eventdispatch", "51 dispatchEvent/bubbling/CustomEvent", false, "parent listener did not run");
+}catch(e){ report("res-eventdispatch", "51 dispatchEvent/bubbling/CustomEvent", false, "exception: " + e); }
+
+/* ---------- Stage 51: environment APIs ---------- */
+try{
+  var ef=[];
+  function echk(c,l){ if(!c) ef.push(l); }
+  echk(globalThis.performance && typeof globalThis.performance.now==="function", "performance.now");
+  echk(typeof globalThis.requestAnimationFrame==="function", "requestAnimationFrame");
+  var mm=null; try{ mm=globalThis.matchMedia("(min-width: 1px)"); }catch(e){}
+  echk(mm && typeof mm.matches==="boolean", "matchMedia");
+  var cs=null; try{ cs=globalThis.getComputedStyle(el("inner51")); }catch(e){}
+  echk(cs && typeof cs.getPropertyValue==="function", "getComputedStyle");
+  var e1=null, e2=null;
+  try{ e1=new globalThis.Event("x"); e2=new globalThis.CustomEvent("y", {detail:5}); }catch(e){}
+  echk(e1 && e1.type==="x", "Event ctor");
+  echk(e2 && e2.detail===5, "CustomEvent detail");
+  echk(globalThis.Node && globalThis.Node.ELEMENT_NODE===1, "Node constants");
+  echk(globalThis.navigator && globalThis.navigator.userAgent && globalThis.navigator.userAgent.length>0,
+    "navigator UA len=" + (globalThis.navigator ? globalThis.navigator.userAgent.length : 0));
+  echk((globalThis.location.href || "").indexOf("test.html")>=0, "location.href");
+  if(globalThis.history && globalThis.history.pushState){
+    try{ if(globalThis.location.search.indexOf("lb51")<0) globalThis.history.pushState({}, "", "?lb51=1"); }
+    catch(e){ ef.push("pushState: " + e); }
+  } else ef.push("history.pushState missing");
+  echk(typeof document.elementFromPoint==="function", "elementFromPoint fn");
+  echk(el("inner51") && typeof el("inner51").scrollIntoView==="function", "scrollIntoView fn");
+  report("res-env", "51 environment APIs", ef.length===0,
+    ef.length ? ef.join("; ") : "performance/rAF/matchMedia/getComputedStyle/Event/Node/navigator/location/history APIs present");
+}catch(e){ report("res-env", "51 environment APIs", false, "exception: " + e); }
+
+/* ---------- Stage 52: attribute preservation ---------- */
+try{
+  var pa=el("persist-attrs");
+  var paOk = pa && pa.getAttribute("data-id")==="persist123" &&
+    pa.getAttribute("aria-label")==="persist-me" &&
+    pa.getAttribute("title")==="t52" && pa.getAttribute("class")==="keepme";
+  report("res-attrspreserve", "52 attributes preserved after rerender", !!paOk,
+    paOk ? "data-id/aria-label/title/class intact on this run (meaningful after a rerender has happened)"
+         : "data-id=" + (pa ? pa.getAttribute("data-id") : "null") +
+           " aria-label=" + (pa ? pa.getAttribute("aria-label") : "null") +
+           " title=" + (pa ? pa.getAttribute("title") : "null") +
+           " class=" + (pa ? pa.getAttribute("class") : "null"));
+}catch(e){ report("res-attrspreserve", "52 attributes preserved after rerender", false, "exception: " + e); }
+
+/* ---------- Stage 52: module script ---------- */
+try{
+  var modTxt=txt(el("module-result"));
+  report("res-module", "52 import-free type=module script", modTxt.indexOf("module-ok")>=0, "module-result=" + modTxt);
+}catch(e){ report("res-module", "52 import-free type=module script", false, "exception: " + e); }
+
+reportPending("res-tracker", "52 tracker script skipped", "check about:jslog for: skipped tracker googletagmanager");
+
+/* ---------- Stages 51/52: observers, rAF, delayed geometry ---------- */
+var rafSeen=false, moSeen=false, roSeen=false;
+try{
+  if(globalThis.requestAnimationFrame){
+    globalThis.requestAnimationFrame(function(){ rafSeen=true; report("res-raf", "51 requestAnimationFrame", true, "callback fired"); });
+  }
+}catch(e){}
+
+try{
+  if(globalThis.IntersectionObserver){
+    var io=new globalThis.IntersectionObserver(function(entries){
+      for(var i=0;i<entries.length;i++){
+        var en=entries[i];
+        if(en.target && en.target.id==="io-visible" && en.isIntersecting){
+          report("res-io", "51 IntersectionObserver visible", true, "io-visible intersecting=YES");
+        } else if(en.target && en.target.id==="io-visible"){
+          reportPending("res-io", "51 IntersectionObserver visible", "waiting - scroll IO visible target into view");
+        } else if(en.target && en.target.id==="io-lazy"){
+          if(en.isIntersecting) report("res-io-lazy", "51 IntersectionObserver lazy", true, "io-lazy intersecting=YES after scroll");
+          else reportPending("res-io-lazy", "51 IntersectionObserver lazy", "waiting - scroll LAZY TARGET into view");
+        }
+      }
+    });
+    if(el("io-visible")) io.observe(el("io-visible"));
+    if(el("io-lazy")) io.observe(el("io-lazy"));
+  }
+}catch(e){}
+
+try{
+  if(globalThis.ResizeObserver && el("geom-box")){
+    var ro=new globalThis.ResizeObserver(function(){ roSeen=true; });
+    ro.observe(el("geom-box"));
+  }
+}catch(e){}
+
+try{
+  if(globalThis.MutationObserver && el("obs-target")){
+    var mo=new globalThis.MutationObserver(function(){ moSeen=true; });
+    mo.observe(el("obs-target"));
+    var ot=el("obs-target");
+    if(ot && txt(ot).indexOf("(mo-changed)")<0) ot.textContent=txt(ot)+" (mo-changed)";
+  }
+}catch(e){}
+
+setTimeout(function(){
+  try{
+    var st=el("status-line");
+    if(st && txt(st).indexOf("booting")>=0) setText(st, "loaded - now complete the manual steps, results are at the top");
+    var g=el("geom-box");
+    if(g && g.getBoundingClientRect){
+      var r=g.getBoundingClientRect();
+      report("res-geometry-load", "51 geometry on load", r.width>0 && r.height>0,
+        "geom-box rect " + Math.round(r.width) + "x" + Math.round(r.height) + " offsetWidth=" + g.offsetWidth);
+    }
+    if(!rafSeen) reportPending("res-raf", "51 requestAnimationFrame", "waiting for callback");
+    report("res-observers", "51 MutationObserver/ResizeObserver", moSeen && roSeen,
+      "mutationSeen=" + moSeen + " resizeSeen=" + roSeen);
+  }catch(e){}
+}, 1200);
+
+/* ---------- Stage 51/52: geometry click + elementFromPoint ---------- */
+reportPending("res-geometry-click", "51/52 geometry on click + elementFromPoint", "tap Run geometry check");
+try{
+  var gb=el("geom-btn");
+  if(gb && gb.addEventListener) gb.addEventListener("click", function(e){
+    var g=el("geom-box"), r=g.getBoundingClientRect();
+    var cx=Math.round(r.left + r.width/2), cy=Math.round(r.top + r.height/2);
+    var hit=document.elementFromPoint(cx, cy);
+    var hitDesc=hit ? (hit.id || hit.tagName || "?") : "null";
+    var rects=g.getClientRects ? g.getClientRects() : [];
+    report("res-geometry-click", "51/52 geometry on click + elementFromPoint",
+      r.width>0 && r.height>0 && !!hit,
+      "rect=" + Math.round(r.width) + "x" + Math.round(r.height) +
+      " offset=" + g.offsetWidth + "x" + g.offsetHeight +
+      " clientRects=" + rects.length +
+      " elementFromPoint(" + cx + "," + cy + ")=" + hitDesc);
+  });
+}catch(e){}
+
+/* ---------- Stage 51: scroll APIs (manual visual) ---------- */
+reportPending("res-scrollapi", "51 scrollTo/scrollIntoView", "tap Scroll to top or Scroll to geometry box and watch the page jump");
+try{
+  var stb=el("scroll-top");
+  if(stb && stb.addEventListener) stb.addEventListener("click", function(){
+    globalThis.scrollTo(0, 0);
+    setTimeout(function(){ report("res-scrollapi", "51 scrollTo/scrollIntoView", true, "scrollTo(0,0) called - verify visually you jumped to the top"); }, 400);
+  });
+  var sgb=el("scroll-geom-btn");
+  if(sgb && sgb.addEventListener) sgb.addEventListener("click", function(){
+    var g=el("geom-box"); if(g && g.scrollIntoView) g.scrollIntoView();
+    setTimeout(function(){ report("res-scrollapi", "51 scrollTo/scrollIntoView", true, "geom-box.scrollIntoView() called - verify visually"); }, 400);
+  });
+}catch(e){}
+
+/* ---------- Stage 52: forms, field sync, events ---------- */
+var nameInput=el("name-input"), agree=el("agree"), choice=el("choice"), form1=el("form1");
+function safeValue(elm){ try{ return elm ? String(elm.value || "") : "null"; }catch(e){ return "err"; } }
+function fieldDetail(){
+  var cb=false, cba=false, sv="";
+  try{ cb = agree ? agree.checked===true : false; }catch(e){}
+  try{ cba = agree ? (agree.getAttribute("checked")!==null) : false; }catch(e){}
+  sv=safeValue(choice);
+  if(!sv){ var so=qsa("#choice option[selected]"); if(so.length) sv="option:"+txt(so[0]); }
+  return "name='" + safeValue(nameInput) + "' agree.checked=" + cb + " agreeAttr=" + cba + " choice='" + sv + "'";
+}
+reportPending("res-inputlistener", "52 input event while typing", "attached - type in Name (mirror updates after next tap/rerender)");
+reportPending("res-changeevent", "52 change events", "attached - change fires on Submit for all form fields");
+reportPending("res-fieldsync", "52 field sync before click", "tap Read fields now after typing/toggling/selecting");
+reportPending("res-submit", "52 submit + preventDefault", "fill the form and tap Submit form");
+reportPending("res-scrollpreserve", "52 scroll preserved on rerender", "scroll to LAZY TARGET, tap Force rerender there, you must stay put");
+
+try{
+  if(nameInput && nameInput.addEventListener){
+    nameInput.addEventListener("input", function(e){
+      var v=safeValue((e && e.target) ? e.target : nameInput);
+      setTextById("mirror", "input-event: " + v);
+      report("res-inputlistener", "52 input event while typing", true, "mirror updated to '" + v + "' - field must not have been cleared");
+    });
+    nameInput.addEventListener("change", function(e){
+      setTextById("change-mirror", "change name: " + fieldDetail());
+      report("res-changeevent", "52 change events", true, "from name-input - " + fieldDetail());
+    });
+  }
+  if(agree && agree.addEventListener) agree.addEventListener("change", function(e){
+    setTextById("change-mirror", "change agree: " + fieldDetail());
+    report("res-changeevent", "52 change events", true, "from agree - " + fieldDetail());
+  });
+  if(choice && choice.addEventListener) choice.addEventListener("change", function(e){
+    setTextById("change-mirror", "change choice: " + fieldDetail());
+    report("res-changeevent", "52 change events", true, "from choice - " + fieldDetail());
+  });
+}catch(e){}
+
+try{
+  var rb=el("read-fields");
+  if(rb && rb.addEventListener) rb.addEventListener("click", function(){
+    var d=fieldDetail();
+    setTextById("readout", "readout: " + d);
+    report("res-fieldsync", "52 field sync before click", true, d + " (verify these match what you typed/chose)");
+  });
+}catch(e){}
+
+try{
+  if(form1 && form1.addEventListener) form1.addEventListener("submit", function(e){
+    if(e && e.preventDefault) e.preventDefault();
+    var d=fieldDetail();
+    setTextById("readout", "submitted: " + d);
+    report("res-submit", "52 submit + preventDefault", true, "handler ran with: " + d + " (URL must NOT have reloaded)");
+  });
+}catch(e){}
+
+try{
+  var nv=safeValue(nameInput);
+  if(nv && nv!=="initial52") report("res-fieldpreserve", "52 field preserved after rerender", true, "name='" + nv + "' survived serialization");
+  else reportPending("res-fieldpreserve", "52 field preserved after rerender", "type a value, trigger a rerender (Read fields / Force rerender), then recheck");
+}catch(e){}
+
+try{
+  function forceRerender(){
+    var c=el("rerender-count");
+    var n=(parseInt(txt(c), 10) || 0) + 1;
+    setText(c, String(n));
+    setTextById("status-line", "Forced rerender #" + n);
+    report("res-scrollpreserve", "52 scroll preserved on rerender", true,
+      "forced rerender #" + n + " - visually, scroll must not jump to the top");
+  }
+  var fr1=el("force-rerender"), fr2=el("force-rerender-2");
+  if(fr1 && fr1.addEventListener) fr1.addEventListener("click", forceRerender);
+  if(fr2 && fr2.addEventListener) fr2.addEventListener("click", forceRerender);
+}catch(e){}
+
+/* ---------- Stage 53: console markers ---------- */
+try{
+  console.log("LBTEST console marker 51-53");
+  try{ var z=null; z.value; }catch(e){ console.error("LBTEST caught expected error: " + e); }
+  report("res-console", "53 console markers", true, "markers emitted - verify them in about:jslog");
+}catch(e){ report("res-console", "53 console markers", false, "exception: " + e); }
+reportPending("res-jslog", "53 about:jslog page", "open Settings > JavaScript log");
+
+/* ---------- Stage 53: storage ---------- */
+try{
+  var sf=[];
+  var before=globalThis.localStorage.getItem("lbtest53");
+  if(before===null) globalThis.localStorage.setItem("lbtest53", "hello53");
+  var after=globalThis.localStorage.getItem("lbtest53");
+  if(after!=="hello53") sf.push("local=" + after);
+  var sbefore=globalThis.sessionStorage.getItem("lbtest53s");
+  if(sbefore===null) globalThis.sessionStorage.setItem("lbtest53s", "session53");
+  if(globalThis.sessionStorage.getItem("lbtest53s")!=="session53") sf.push("session");
+  globalThis.localStorage.setItem("lbtest53temp", "tmp");
+  var lenOk=globalThis.localStorage.length>=1;
+  var keyOk=globalThis.localStorage.key(0)!==null;
+  globalThis.localStorage.removeItem("lbtest53temp");
+  var removed=globalThis.localStorage.getItem("lbtest53temp")===null;
+  if(!lenOk || !keyOk || !removed) sf.push("length/key/remove:" + lenOk + "/" + keyOk + "/" + removed);
+  report("res-storage", "53 localStorage/sessionStorage", sf.length===0,
+    sf.length ? sf.join("; ") :
+      (before===null ? "local was absent, set hello53 + session + length/key/remove OK"
+                     : "local found existing '" + before + "' (persisted across rerenders/reloads) + session + length/key/remove OK"));
+}catch(e){ report("res-storage", "53 localStorage/sessionStorage", false, "exception: " + e); }
+
+/* ---------- Stage 53: cookies ---------- */
+try{
+  var ck=document.cookie || "";
+  if(ck.indexOf("lbtest53=cookie53")<0){
+    document.cookie="lbtest53=cookie53; path=/";
+    ck=document.cookie || "";
+  }
+  report("res-cookie", "53 document.cookie", ck.indexOf("lbtest53=cookie53")>=0,
+    "cookie now: " + (ck || "empty") + " (reload the page - it should still be there)");
+}catch(e){ report("res-cookie", "53 document.cookie", false, "exception: " + e); }
+
+/* ---------- Stage 53: fetch JSON ---------- */
+reportPending("res-fetchjson", "53 fetch JSON", "fetching test-data.json...");
+try{
+  if(typeof globalThis.fetch==="function"){
+    globalThis.fetch("test-data.json").then(function(r){
+      var st=r.status, ok=r.ok;
+      return r.json().then(function(data){
+        var good = ok && data && data.message==="hello-fetch" && data.value===53;
+        report("res-fetchjson", "53 fetch JSON", !!good,
+          "status=" + st + " ok=" + ok + " message=" + (data ? data.message : "null") +
+          " value=" + (data ? data.value : "null") +
+          " items=" + (data && data.items ? data.items.join(",") : "null"));
+      });
+    }).catch(function(e){
+      report("res-fetchjson", "53 fetch JSON", false, "error: " + e + " (is the python server running, with test-data.json next to test.html?)");
+    });
+  } else report("res-fetchjson", "53 fetch JSON", false, "fetch is not a function");
+}catch(e){ report("res-fetchjson", "53 fetch JSON", false, "exception: " + e); }
+
+/* ---------- Stage 53: fetch text + headers ---------- */
+reportPending("res-fetchtext", "53 fetch text + headers", "fetching test.html...");
+try{
+  if(typeof globalThis.fetch==="function"){
+    globalThis.fetch("test.html").then(function(r){
+      var st=r.status, ok=r.ok, ct=null;
+      try{ ct=r.headers.get("content-type"); }catch(e2){}
+      return r.text().then(function(t){
+        var has=t.indexOf("LiteBrowser Compat Test")>=0;
+        report("res-fetchtext", "53 fetch text + headers", ok && has,
+          "status=" + st + " content-type=" + ct + " bodyHasTitle=" + has);
+      });
+    }).catch(function(e){
+      report("res-fetchtext", "53 fetch text + headers", false, "error: " + e);
+    });
+  } else report("res-fetchtext", "53 fetch text + headers", false, "fetch is not a function");
+}catch(e){ report("res-fetchtext", "53 fetch text + headers", false, "exception: " + e); }
+
+/* ---------- Stage 53: XMLHttpRequest ---------- */
+try{
+  var XHR=globalThis.XMLHttpRequest;
+  if(XHR){
+    var xhr=new XHR();
+    xhr.open("GET", "test-data.json");
+    xhr.onload=function(){
+      var ok=false, msg="null", val="null";
+      try{
+        var d=JSON.parse(xhr.responseText);
+        msg=d.message; val=d.value;
+        ok = xhr.status===200 && msg==="hello-fetch" && val===53;
+      }catch(e){ msg="parse-error"; }
+      report("res-xhr", "53 XMLHttpRequest", ok,
+        "status=" + xhr.status + " readyState=" + xhr.readyState + " message=" + msg + " value=" + val + " responseURL=" + (xhr.responseURL || ""));
+    };
+    xhr.onerror=function(){ report("res-xhr", "53 XMLHttpRequest", false, "network error"); };
+    xhr.send();
+  } else report("res-xhr", "53 XMLHttpRequest", false, "XMLHttpRequest missing");
+}catch(e){ report("res-xhr", "53 XMLHttpRequest", false, "exception: " + e); }
+
+/* ---------- Stage 53: Headers / Request / Response ---------- */
+try{
+  var h=new globalThis.Headers();
+  h.set("X-LB-Test", "v53");
+  var hOk=h.get("x-lb-test")==="v53";
+  var req=new globalThis.Request("test-data.json", {method:"GET"});
+  var resp=new globalThis.Response("response-body-53", {status:201});
+  resp.text().then(function(t){
+    report("res-respctor", "53 Headers/Request/Response",
+      hOk && resp.status===201 && t==="response-body-53" && req.url==="test-data.json",
+      "header=" + h.get("X-LB-Test") + " req=" + req.method + " " + req.url + " status=" + resp.status + " body=" + t);
+  });
+}catch(e){ report("res-respctor", "53 Headers/Request/Response", false, "exception: " + e); }
+
+recalc();
+</script>
+</body>
+</html>
+

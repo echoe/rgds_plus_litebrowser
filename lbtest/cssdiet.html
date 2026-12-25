@@ -1,0 +1,9 @@
+<!DOCTYPE html><html><head><meta charset="utf-8"><title>css for litehtml</title>
+<style>:root{--brand:#0a6; --gap:4px} body{margin:0} .red{color:red}</style></head><body><p class="red">hi</p>
+<script>
+class CssHost extends HTMLElement{ constructor(){ super(); var sr=this.attachShadow({mode:"open"});
+  sr.innerHTML='<style>:host{display:block;color:var(--brand)} :host(.big){font-size:2em} .a > .b{margin:var(--gap,1px)} .c{padding:var(--missing,7px)}'+
+   ' ::slotted(span){color:blue} @keyframes spin{from{top:0}to{top:1px}} @font-face{font-family:X;src:url(x.woff)} :host-context(.dark){color:white} .q::part(x){y:1}</style><div class="a"><span class="b">in</span></div><slot></slot>'; } }
+customElements.define("css-host", CssHost);
+for (var i = 0; i < 5; i++) { var h = document.createElement("css-host"); if (i === 0) h.className = "big"; h.innerHTML = "<span>light</span>"; document.body.appendChild(h); }
+</script></body></html>

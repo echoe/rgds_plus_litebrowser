@@ -1,0 +1,42 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>Module test</title>
+<script type="importmap">{"imports":{"vendor":"./mod/vendor/vendor.js","vendor/":"./mod/vendor/","@app/":"./mod/lib/"}}</script>
+</head><body>
+<h1>ES module test</h1>
+<ul id="r"><li>classic: pending</li></ul>
+<script>
+console.log("MODTEST classic ran");
+document.getElementById("r").innerHTML += "<li>classic: ok</li>";
+</script>
+<script nomodule>console.log("MODTEST FAIL nomodule script ran");</script>
+<script type="module">
+import { add, counter, bump } from "./mod/a.js";
+import def, { name } from "./mod/lib/b.js";
+import vendor from "vendor";
+import { helper } from "vendor/helper.js";
+import { twice } from "@app/util.js";
+import { sharedCount } from "./mod/shared.js";
+import { cycA } from "./mod/cycle-a.js";
+function li(t){ var e=document.createElement("li"); e.textContent=t; document.getElementById("r").appendChild(e); console.log("MODTEST "+t); }
+li("inline module: add="+add(2,3));
+li("default+named: "+def()+" "+name);
+li("importmap exact: "+vendor);
+li("importmap prefix: "+helper());
+li("importmap @app/: "+twice(21));
+bump(); bump();
+li("live binding: counter="+counter);
+li("shared instance: "+sharedCount());
+li("cycle: "+cycA());
+li("import.meta.url ends with test: "+(import.meta.url.indexOf("mod.html")>0));
+li("module this is undefined: "+(typeof this));
+li("strict mode: "+(function(){ return this===undefined; })());
+const m = await import("./mod/dyn.js");
+li("dynamic import: "+m.default+" shared="+m.dynShared());
+li("top-level await done");
+</script>
+<script type="module">
+import "./mod/does-not-exist.js";
+console.log("MODTEST FAIL should not run");
+</script>
+<script type="module" src="./mod/ext.js"></script>
+</body></html>
